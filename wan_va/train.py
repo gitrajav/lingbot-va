@@ -1,9 +1,10 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 import argparse
+import ast
+import math
 import os
 import sys
 from pathlib import Path
-import wandb
 
 import torch
 import torch.distributed as dist
@@ -23,6 +24,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from configs import VA_CONFIGS
 from distributed.fsdp import shard_model, apply_ac
+from distributed.device import get_device, synchronize, empty_cache
 from distributed.util import (
     _configure_model, 
     init_distributed, 
@@ -43,13 +45,34 @@ from utils import (
     FlowMatchScheduler
 )
 
-from dataset import MultiLatentLeRobotDataset
+from dataset import PackDataset, pack_collate
+from dataset.pack_dataset import load_empty_emb
+from utils.det import (
+    StepSampler,
+    StreamSampler,
+    det_v1_eval_schedule,
+    det_v1_schedule,
+    eval_sample_generator,
+    sample_timestep_id_keyed,
+    train_sample_generator,
+)
+from utils import metrics as lbva_metrics
+from distributed.device import (
+    device_type,
+    max_memory_allocated_gib,
+    reset_peak_memory_stats,
+)
+import time
+import statistics
+import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint.state_dict import set_model_state_dict
 import gc
 
 
 class Trainer:
     def __init__(self, config):
         if config.enable_wandb and config.rank == 0:
+            import wandb
             wandb.login(host=os.environ['WANDB_BASE_URL'], key=os.environ['WANDB_API_KEY'])
             self.wandb = wandb
             self.wandb.init(
@@ -64,10 +87,10 @@ class Trainer:
             logger.info("WandB logging enabled")
         self.step = 0
         self.config = config
-        self.device = torch.device(f"cuda:{config.local_rank}")
+        self.device = get_device(config.local_rank)
         self.dtype = config.param_dtype
         self.patch_size = config.patch_size
-
+        self.attn_mode = getattr(config, 'attn_mode', 'flex')
         # Load models
         logger.info("Loading models...")
 
@@ -85,7 +108,7 @@ class Trainer:
             transformer_path,
             torch_dtype=torch.float32,
             torch_device='cpu',
-            attn_mode="flex"
+            attn_mode=self.attn_mode
         )
 
         logger.info("Setting up activation checkpointing ...")
@@ -104,36 +127,56 @@ class Trainer:
         self.transformer.requires_grad_(True)
 
         # Optimizer
-        self.optimizer = torch.optim.AdamW(
-            [p for p in self.transformer.parameters() if p.requires_grad],
-            lr=config.learning_rate,
-            betas=(config.beta1, config.beta2),
-            eps=1e-8,
-            weight_decay=config.weight_decay,
-            fused=True,
-            foreach=False,
-        )
+        if self.device.type == "tpu":
+            self.optimizer = torch.optim.AdamW(
+                [p for p in self.transformer.parameters() if p.requires_grad],
+                lr=config.learning_rate,
+                betas=(config.beta1, config.beta2),
+                eps=1e-8,
+                weight_decay=config.weight_decay,
+                fused=False,  # torch fused AdamW has no TPU kernel; same math with foreach=True
+                foreach=True,
+            )
+        elif self.device.type != "tpu":
+            self.optimizer = torch.optim.AdamW(
+                [p for p in self.transformer.parameters() if p.requires_grad],
+                lr=config.learning_rate,
+                betas=(config.beta1, config.beta2),
+                eps=1e-8,
+                weight_decay=config.weight_decay,
+                fused=True,
+                foreach=False,
+            )
 
         self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, 
             lr_lambda=lambda step: warmup_constant_lambda(step, warmup_steps=config.warmup_steps))
 
         # Setup dataloaders
         logger.info("Setting up datasets...")
-        train_dataset = MultiLatentLeRobotDataset(config=config)
-        train_sampler = DistributedSampler(
-            train_dataset,
-            num_replicas=config.world_size,
-            rank=config.rank,
-            shuffle=True,
-            seed=42
-        ) if config.world_size > 1 else None
-        self.train_loader = DataLoader(
-            train_dataset,
-            batch_size=config.batch_size,
-            shuffle=(train_sampler is None), 
-            num_workers=config.load_worker,
-            sampler=train_sampler,
-        )
+        # Determinism knobs; defaults reproduce upstream behaviour.
+        self.seed = getattr(config, 'seed', 42)
+        self.deterministic_inputs = getattr(config, 'deterministic_inputs', False)
+        self.chunk_window_schedule = getattr(config, 'chunk_window_schedule', 'upstream_random')
+        self.force_window_size = getattr(config, 'force_window_size', None)
+        self.sample_order = getattr(config, 'sample_order', 'upstream')
+        self.gradient_accumulation_steps = getattr(config, 'gradient_accumulation_steps', 1)
+        if self.deterministic_inputs:
+            torch.manual_seed(self.seed)
+        self.data_source = getattr(config, 'data_source', 'lerobot')
+        collate_fn = None
+        if self.data_source == 'pack':
+            train_dataset = PackDataset(config.pack_root, split='train',
+                                        manifest=getattr(config, 'pack_manifest', 'MANIFEST.jsonl'))
+            self.empty_emb = load_empty_emb(config.pack_root)
+            collate_fn = pack_collate
+        elif self.data_source == 'lerobot':
+            from dataset import MultiLatentLeRobotDataset
+            train_dataset = MultiLatentLeRobotDataset(config=config)
+        else:
+            raise ValueError(f"unknown data_source {self.data_source!r}")
+        self.train_dataset = train_dataset
+        self.collate_fn = collate_fn
+        self._build_loader(start_step=0)
 
         self.train_scheduler_latent = FlowMatchScheduler(shift=self.config.snr_shift, sigma_min=0.0, extra_one_step=True)
         self.train_scheduler_latent.set_timesteps(1000, training=True)
@@ -143,10 +186,47 @@ class Trainer:
         self.save_dir = Path(config.save_root) / "checkpoints"
         self.save_dir.mkdir(parents=True, exist_ok=True)
 
-        self.gradient_accumulation_steps = getattr(config, 'gradient_accumulation_steps', 1)
+        self.start_step = 0
+        self.resumed_checkpoint_sha256 = None
+        if getattr(config, 'resume_from', None):
+            self._load_training_state(config.resume_from)
+        self._init_metrics()
+
+    def _build_loader(self, start_step):
+        """(Re)builds the train loader so the first batch it yields belongs to `start_step`."""
+        config = self.config
+        train_dataset = self.train_dataset
+        per_step = config.world_size * config.batch_size * self.gradient_accumulation_steps
+        if self.sample_order == 'stream':
+            train_sampler = StreamSampler(
+                config.stream_file, train_dataset.row_id_to_index, self.seed, config.rank,
+                config.world_size, batch_size=config.batch_size,
+                grad_accum=self.gradient_accumulation_steps, start_step=start_step)
+        elif self.sample_order == 'det_v1':
+            # Resumable keyed order; the cursor is the global sample position.
+            train_sampler = StepSampler(
+                len(train_dataset), self.seed, config.rank, config.world_size,
+                batch_size=config.batch_size, start=start_step * per_step)
+        elif self.sample_order == 'upstream':
+            train_sampler = DistributedSampler(
+                train_dataset,
+                num_replicas=config.world_size,
+                rank=config.rank,
+                shuffle=True,
+                seed=42
+            ) if config.world_size > 1 else None
+        else:
+            raise ValueError(f"unknown sample_order {self.sample_order!r}")
+        self.train_sampler = train_sampler
+        self.train_loader = DataLoader(
+            train_dataset,
+            batch_size=config.batch_size,
+            shuffle=(train_sampler is None), 
+            num_workers=config.load_worker,
+            sampler=train_sampler,
+            collate_fn=self.collate_fn,
+        )
         self.train_loader_iter = None
-        # if hasattr(config, 'resume_from') and config.resume_from:
-        #     self._load_training_state(config.resume_from)
     
     def _get_next_batch(self):
         """Get next batch from iterator, reset if epoch is finished."""
@@ -164,12 +244,23 @@ class Trainer:
         
         return batch
 
+    def _randn_like(self, x, g):
+        # Keyed mode draws fp32 normals on CPU (portable across devices) then casts.
+        if g is None:
+            return torch.zeros_like(x).normal_()
+        return torch.randn(x.shape, generator=g, dtype=torch.float32).to(device=x.device, dtype=x.dtype)
+
+    def _timestep_id(self, g, **kwargs):
+        if g is None:
+            return sample_timestep_id(**kwargs)
+        return sample_timestep_id_keyed(generator=g, **kwargs)
+
     @torch.no_grad()
-    def _add_noise(self, latent, train_scheduler, action_mask=False, action_mode=False, noisy_cond_prob=0.):
+    def _add_noise(self, latent, train_scheduler, action_mask=False, action_mode=False, noisy_cond_prob=0., generator=None):
         B, C, F, H, W = latent.shape
 
-        timestep_ids = sample_timestep_id(batch_size=F, num_train_timesteps=train_scheduler.num_train_timesteps)
-        noise = torch.zeros_like(latent).normal_()
+        timestep_ids = self._timestep_id(generator, batch_size=F, num_train_timesteps=train_scheduler.num_train_timesteps)
+        noise = self._randn_like(latent, generator)
         timesteps = train_scheduler.timesteps[timestep_ids].to(device=self.device)
         noisy_latents =train_scheduler.add_noise(latent, noise, timesteps, t_dim=2)
         targets =train_scheduler.training_target(latent, noise, timesteps)
@@ -189,14 +280,15 @@ class Trainer:
         ).to(self.device)  # shape: [4, seq_len]
         latent_grid_id = latent_grid_id[None].repeat(B, 1, 1)
 
-        if torch.rand(1).item() < noisy_cond_prob:
-            cond_timestep_ids = sample_timestep_id(
+        if torch.rand(1, generator=generator).item() < noisy_cond_prob:
+            cond_timestep_ids = self._timestep_id(
+                    generator,
                     batch_size=F,
                     min_timestep_bd=0.5, 
                     max_timestep_bd=1.0, 
                     num_train_timesteps=train_scheduler.num_train_timesteps,
                 )
-            noise = torch.zeros_like(latent).normal_()
+            noise = self._randn_like(latent, generator)
             cond_timesteps = train_scheduler.timesteps[cond_timestep_ids].to(device=self.device)
             latent = train_scheduler.add_noise(latent, noise, cond_timesteps, t_dim=2)
         else:
@@ -217,8 +309,23 @@ class Trainer:
         )
 
     @torch.no_grad()
-    def _prepare_input_dict(self, batch_dict):
-        """Prepare input dict following infer code pattern from wan_va_server.py."""
+    def _prepare_input_dict(self, batch_dict, generator=None, chunk_window=None, cfg_dropout=True):
+        """Prepare input dict following infer code pattern from wan_va_server.py.
+
+        generator: keyed CPU generator for this micro batch (None = upstream global RNG).
+        chunk_window: (chunk_size, window_size) from the configured schedule (None = upstream draw).
+        Draw order with a generator: cfg coin, latent timestep ids, latent noise, latent cond coin
+        [, cond timestep ids, cond noise], action timestep ids, action noise, action cond coin.
+        """
+        if self.data_source == 'pack':
+            # Packs store the caption embedding; apply the dataset's cfg dropout here.
+            drop = torch.rand(batch_dict['text_emb'].shape[0], generator=generator) < self.config.cfg_prob
+            if not cfg_dropout:
+                drop = torch.zeros_like(drop)
+            batch_dict['text_emb'] = torch.where(
+                drop.to(self.device)[:, None, None],
+                self.empty_emb.to(device=self.device, dtype=batch_dict['text_emb'].dtype)[None],
+                batch_dict['text_emb'])
         # Generate grid_id following infer code (no batch dimension yet)
         # For action mode: get_mesh_id(shape[-3], shape[-2], shape[-1], t=1, f_w=1, f_shift, action=True)
         latent_dict = self._add_noise(
@@ -226,24 +333,28 @@ class Trainer:
             train_scheduler=self.train_scheduler_latent, 
             action_mask=None, 
             action_mode=False,
-            noisy_cond_prob=0.5)
+            noisy_cond_prob=0.5,
+            generator=generator)
         
         action_dict = self._add_noise(
             latent=batch_dict['actions'], 
             train_scheduler=self.train_scheduler_action, 
             action_mask=batch_dict['actions_mask'], 
             action_mode=True,
-            noisy_cond_prob=0.0)
+            noisy_cond_prob=0.0,
+            generator=generator)
 
         latent_dict['text_emb'] = batch_dict['text_emb']
         action_dict['text_emb'] = batch_dict['text_emb']
         action_dict['actions_mask'] = batch_dict['actions_mask']
 
+        if chunk_window is None:
+            chunk_window = (torch.randint(1, 5, (1,)).item(), torch.randint(4, 65, (1,)).item())
         input_dict = {
             'latent_dict': latent_dict,
             'action_dict': action_dict,
-            'chunk_size': torch.randint(1, 5, (1,)).item(),
-            'window_size': torch.randint(4, 65, (1,)).item(),
+            'chunk_size': chunk_window[0],
+            'window_size': chunk_window[1],
         }
         return input_dict
 
@@ -255,7 +366,8 @@ class Trainer:
 
     def compute_loss(self,
         input_dict,
-        pred
+        pred,
+        grad_accum_scale=True,
     ):
         latent_pred, action_pred = pred
         action_pred = rearrange(action_pred, 'b (f n) c -> b c f n 1', f=input_dict['action_dict']['targets'].shape[-3])
@@ -292,12 +404,29 @@ class Trainer:
         action_mask_per_frame = action_mask.sum(dim=1)  # (B*F,)
         action_loss = (action_loss_per_frame / (action_mask_per_frame + 1e-6)).mean()
 
+        if not grad_accum_scale:
+            return latent_loss, action_loss
         return latent_loss / self.gradient_accumulation_steps, action_loss / self.gradient_accumulation_steps
+
+    def _micro_position(self, batch_idx):
+        """Index of this rank's micro batch within the optimizer step, in global (micro, rank)
+        order. Matches StepSampler, so the same sample gets the same key on any world size."""
+        return batch_idx * self.config.world_size + self.config.rank
+
+    def _step_chunk_window(self):
+        if self.chunk_window_schedule == 'det_v1':
+            return det_v1_schedule(self.seed, self.step, self.force_window_size)
+        if self.chunk_window_schedule == 'upstream_random':
+            return None
+        raise ValueError(f"unknown chunk_window_schedule {self.chunk_window_schedule!r}")
 
     def _train_step(self, batch, batch_idx):
         """Train a single batch, returns losses for logging."""
         batch = self.convert_input_format(batch)
-        input_dict = self._prepare_input_dict(batch)
+        generator = (train_sample_generator(self.seed, self.step, self._micro_position(batch_idx))
+                     if self.deterministic_inputs else None)
+        input_dict = self._prepare_input_dict(batch, generator=generator,
+                                              chunk_window=self._step_chunk_window())
         
         should_sync = (batch_idx + 1) % self.gradient_accumulation_steps == 0
         
@@ -313,12 +442,22 @@ class Trainer:
         loss.backward()
 
         losses = {'latent_loss': latent_loss.detach(), 'action_loss': action_loss.detach()}
+        if self.attn_mode == 'tpu_df':
+            pad_sq = getattr(self.transformer, '_pad_grad_sq', None)
+            if pad_sq is not None:
+                prev = getattr(self, '_pad_grad_sq_acc', None)
+                self._pad_grad_sq_acc = pad_sq.detach() if prev is None else prev + pad_sq.detach()
+                self.transformer._pad_grad_sq = None
+        losses['info'] = self._sample_info(input_dict, batch)
         
         # Only update weights after accumulating gradients
         if should_sync:
             total_norm = torch.nn.utils.clip_grad_norm_(self.transformer.parameters(), 2.0)
+            losses['lr_applied'] = self.lr_scheduler.get_last_lr()[0]
             self.optimizer.step()
             self.lr_scheduler.step()
+            if self.step == self.start_step:
+                self._dtype_audit()
             self.optimizer.zero_grad()
             
             losses['total_norm'] = total_norm
@@ -328,22 +467,200 @@ class Trainer:
 
         return losses
 
+    # ------------------------------------------------------------------ metrics
+
+    def _sample_info(self, input_dict, batch):
+        B, _, L_F, L_H, L_W = input_dict['latent_dict']['noisy_latents'].shape
+        _, _, A_F, A_H, A_W = input_dict['action_dict']['noisy_latents'].shape
+        p = self.patch_size
+        latent_tokens = B * (L_F // p[0]) * (L_H // p[1]) * (L_W // p[2])
+        action_tokens = B * A_F * A_H * A_W
+        unpadded = 2 * (latent_tokens + action_tokens)
+        info = {
+            'seq_len_unpadded': unpadded,
+            'seq_len': unpadded + (128 - unpadded % 128) % 128,
+            'chunk_size': int(input_dict['chunk_size']),
+            'window_size': int(input_dict['window_size']),
+        }
+        if 'index' in batch:
+            info['sample_ids'] = [self.train_dataset.rows[i]['row_id'] for i in batch['index'].tolist()]
+        return info
+
+    def _dtype_audit(self):
+        params = [p for p in self.transformer.parameters()]
+        grads = [p.grad for p in params if p.grad is not None]
+        moments, others = [], []
+        for st in self.optimizer.state.values():
+            for k, v in st.items():
+                if torch.is_tensor(v):
+                    (moments if k in ('exp_avg', 'exp_avg_sq') else others).append(v)
+        n_float8 = sum(lbva_metrics.is_fp8(t.dtype) for t in params + grads + moments + others)
+        self.metrics_writer.write({
+            'record': 'dtype_audit',
+            'step': self.step,
+            'compute_dtype': lbva_metrics.dtype_name(self.dtype),
+            'master_param_dtypes': lbva_metrics.dtype_histogram(params),
+            'grad_dtypes': lbva_metrics.dtype_histogram(grads),
+            'optim_moment_dtypes': lbva_metrics.dtype_histogram(moments),
+            'optim_state_dtypes': lbva_metrics.dtype_histogram(moments + others),
+            'fp8_tensor_count': int(n_float8),
+        })
+
+    def _init_metrics(self):
+        config = self.config
+        is_rank0 = config.rank == 0
+        lbva_metrics.raise_compile_metrics_limit()
+        run_id = [lbva_metrics.new_run_id() if is_rank0 else None]
+        if dist.is_initialized():
+            dist.broadcast_object_list(run_id, src=0)
+        self.run_id = run_id[0]
+        self.metrics_dir = Path(config.save_root) / 'metrics'
+        self.metrics_writer = lbva_metrics.JsonlWriter(
+            str(self.metrics_dir / 'train_metrics.jsonl'), enabled=is_rank0)
+        repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.git_sha, git_dirty = lbva_metrics.git_info(repo_dir)
+        master_dtypes = sorted({lbva_metrics.dtype_name(p.dtype) for p in self.transformer.parameters()})
+        manifest_sha = None
+        if self.data_source == 'pack':
+            from dataset.pack_dataset import manifest_sha256
+            manifest_sha = manifest_sha256(config.pack_root, getattr(config, 'pack_manifest', 'MANIFEST.jsonl'))
+        distinct_buckets = getattr(config, 'distinct_buckets', None)
+        if distinct_buckets is None and self.data_source == 'pack':
+            if self.sample_order == 'stream' and hasattr(self.train_sampler, 'steps'):
+                distinct_buckets = len({rec.get('bucket') for rec in self.train_sampler.steps.values()
+                                        if rec.get('bucket') is not None})
+            else:
+                distinct_buckets = len({r.get('bucket') for r in self.train_dataset.rows
+                                        if r.get('bucket') is not None})
+        env_lock_sha = os.environ.get('LBVA_ENV_LOCK_SHA256') or getattr(config, 'env_lock_sha256', None)
+        self.metrics_writer.write({
+            'record': 'meta',
+            'schema_version': lbva_metrics.SCHEMA_VERSION,
+            'run_id': self.run_id,
+            'git_sha': self.git_sha,
+            'git_dirty': git_dirty,
+            'config_name': getattr(config, 'config_name', None),
+            'seed': self.seed,
+            'harness_nonce': os.environ.get('CAMPAIGN_HARNESS_NONCE') or os.environ.get('HARNESS_NONCE'),
+            'env_lock_sha256': env_lock_sha,
+            'world_size': config.world_size,
+            'device_type': device_type(),
+            'torch_version': torch.__version__,
+            'attn_mode': self.attn_mode,
+            'param_dtype': lbva_metrics.dtype_name(self.dtype),
+            'reduce_dtype': 'float32',
+            'master_param_dtype': master_dtypes[0] if len(master_dtypes) == 1 else master_dtypes,
+            'patch_size': list(self.patch_size),
+            'batch_size': config.batch_size,
+            'gradient_accumulation_steps': self.gradient_accumulation_steps,
+            'global_batch': config.world_size * config.batch_size * self.gradient_accumulation_steps,
+            'learning_rate': config.learning_rate,
+            'warmup_steps': config.warmup_steps,
+            'weight_decay': config.weight_decay,
+            'deterministic_inputs': self.deterministic_inputs,
+            'data_source': self.data_source,
+            'pack_root': getattr(config, 'pack_root', None),
+            'pack_manifest_sha256': manifest_sha,
+            'sample_order': self.sample_order,
+            'stream_file': getattr(config, 'stream_file', None),
+            'schedule': self.chunk_window_schedule,
+            'force_window_size': self.force_window_size,
+            'distinct_buckets': distinct_buckets,
+            'num_steps': config.num_steps,
+            'start_step': self.start_step,
+            'resume_from': getattr(config, 'resume_from', None),
+            'resumed_checkpoint_sha256': self.resumed_checkpoint_sha256,
+        })
+
+    # ------------------------------------------------------------------ eval
+
+    @torch.no_grad()
+    def evaluate(self):
+        """Video and action loss on the fixed held-out split with step-independent keyed noise.
+
+        Rows are split round robin over ranks (all ranks run the same number of forwards, as
+        FSDP requires); cfg dropout is off; (chunk, window) comes from det_v1 keyed by row."""
+        config = self.config
+        if self.data_source != 'pack':
+            raise ValueError("evaluate() requires data_source='pack'")
+        eval_seed = getattr(config, 'eval_seed', 0)
+        eval_set = PackDataset(config.pack_root, split='eval',
+                               manifest=getattr(config, 'pack_manifest', 'MANIFEST.jsonl'))
+        n = len(eval_set)
+        ws, rank = config.world_size, config.rank
+        per_rank = (n + ws - 1) // ws
+        local = []
+        for j in range(per_rank):
+            idx = j * ws + rank
+            real = idx < n
+            idx = idx if real else idx % n
+            row = eval_set.rows[idx]
+            batch = self.convert_input_format(pack_collate([eval_set[idx]]))
+            input_dict = self._prepare_input_dict(
+                batch, generator=eval_sample_generator(eval_seed, row['row_id']),
+                chunk_window=det_v1_eval_schedule(eval_seed, row['row_id'], self.force_window_size),
+                cfg_dropout=False)
+            if self.device.type == "tpu":
+                with torch.compiler.set_stance("force_eager"):
+                    output = self.transformer(input_dict, train_mode=True)
+            elif self.device.type != "tpu":
+                output = self.transformer(input_dict, train_mode=True)
+            latent_loss, action_loss = self.compute_loss(input_dict, output, grad_accum_scale=False)
+            if real:
+                info = self._sample_info(input_dict, {})
+                local.append({'row_id': row['row_id'], 'idx': idx,
+                              'latent_loss': lbva_metrics.to_float(latent_loss),
+                              'action_loss': lbva_metrics.to_float(action_loss),
+                              'chunk_size': info['chunk_size'], 'window_size': info['window_size'],
+                              'seq_len_unpadded': info['seq_len_unpadded']})
+        gathered = [None] * ws if dist.is_initialized() else [local]
+        if dist.is_initialized():
+            dist.all_gather_object(gathered, local)
+        if rank == 0:
+            rows = sorted((r for g in gathered for r in g), key=lambda r: r.pop('idx'))
+            lat = sum(r['latent_loss'] for r in rows) / len(rows)
+            act = sum(r['action_loss'] for r in rows) / len(rows)
+            from dataset.pack_dataset import manifest_sha256
+            record = {
+                'record': 'eval', 'schema_version': lbva_metrics.SCHEMA_VERSION,
+                'step': self.step, 'run_id': self.run_id, 'git_sha': self.git_sha,
+                'device_type': device_type(), 'seed': self.seed, 'eval_seed': eval_seed,
+                'n_rows': len(rows),
+                'manifest_sha256': manifest_sha256(config.pack_root, getattr(config, 'pack_manifest', 'MANIFEST.jsonl')),
+                'latent_loss': lat, 'action_loss': act, 'loss': lat + act,
+                'per_row': rows,
+            }
+            self.metrics_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.metrics_dir / f'eval_step{self.step:06d}.json', 'w') as f:
+                json.dump(record, f, indent=1)
+            logger.info(f"Eval step {self.step}: latent_loss={lat:.6f} action_loss={act:.6f} rows={len(rows)}")
+        if dist.is_initialized():
+            dist.barrier()
+
+    # ------------------------------------------------------------------ checkpointing
+
+    def _training_state_dicts(self):
+        return {
+            'model': get_model_state_dict(self.transformer),
+            'optim': get_optimizer_state_dict(self.transformer, self.optimizer),
+        }
+
     def save_checkpoint(self,):
         """Save model checkpoint in the same format as pretrained model."""
+        if self.device.type == 'tpu':
+            from distributed.tpu_checkpoint import save_checkpoint_tpu
+            return save_checkpoint_tpu(self, lbva_metrics, logger)
+        t0 = time.perf_counter()
+        checkpoint_dir = self.save_dir / f"checkpoint_step_{self.step}"
         try:
             state_dict = get_model_state_dict(
                 self.transformer,
                 options=StateDictOptions(full_state_dict=True, cpu_offload=True),
             )
             state_dict_bf16 = {k: v.to(torch.bfloat16) for k, v in state_dict.items()}
-            # optim_state = get_optimizer_state_dict(
-            #         self.transformer, self.optimizer,
-            #         options=StateDictOptions(full_state_dict=True, cpu_offload=True),
-            #     )
 
             # Only rank 0 saves the checkpoint
             if self.config.rank == 0:
-                checkpoint_dir = self.save_dir / f"checkpoint_step_{self.step}"
                 checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
                 # Save transformer in the same format as pretrained model
@@ -364,15 +681,6 @@ class Trainer:
                 with open(config_file, 'w') as f:
                     json.dump(config_dict, f, indent=2)
 
-                # # Save optimizer state and training metadata in PyTorch format
-                # training_state_path = checkpoint_dir / "training_state.pt"
-                # logger.info(f"Saving training state to {training_state_path}")
-                # torch.save({
-                #     'step': self.step,
-                #     'optimizer_state_dict': optim_state,
-                #     'config': vars(self.config),
-                # }, training_state_path)
-
                 logger.info(f"Checkpoint saved successfully at step {self.step}")
 
             # Synchronize all processes after saving
@@ -388,29 +696,100 @@ class Trainer:
             if dist.is_initialized():
                 dist.barrier()
 
-    def _load_training_state(self, checkpoint_path):
-        """Load training state (optimizer + step) after FSDP and optimizer creation."""
-        checkpoint_dir = Path(checkpoint_path)
-        training_state_path = checkpoint_dir / "training_state.pt"
-
-        if not training_state_path.exists():
+        if getattr(self.config, 'save_training_state', True):
+            # Sharded fp32 model + AdamW state, LR schedule, step, data cursor and RNG, so a
+            # resumed run reproduces the uninterrupted one. Errors here must not be swallowed.
+            dcp.save(self._training_state_dicts(), checkpoint_id=str(checkpoint_dir / "training_state"))
+            rng_dir = checkpoint_dir / "rng"
+            rng_dir.mkdir(parents=True, exist_ok=True)
+            rng = {'cpu': torch.get_rng_state()}
+            if device_type() == 'cuda':
+                rng['cuda'] = torch.cuda.get_rng_state()
+            torch.save(rng, rng_dir / f"rank{self.config.rank}.pt")
             if self.config.rank == 0:
-                logger.warning(f"Training state not found: {training_state_path}, starting from step 0")
+                meta = {
+                    'step': self.step,
+                    'data_cursor_step': self.step,
+                    'seed': self.seed,
+                    'lr_scheduler': self.lr_scheduler.state_dict(),
+                    'world_size': self.config.world_size,
+                    'sample_order': self.sample_order,
+                    'run_id': self.run_id,
+                    'git_sha': self.git_sha,
+                }
+                with open(checkpoint_dir / "meta.json", 'w') as f:
+                    json.dump(meta, f, indent=2, default=str)
+            if dist.is_initialized():
+                dist.barrier()
+        total = time.perf_counter() - t0
+        ckpt_sha = lbva_metrics.checkpoint_sha256(checkpoint_dir) if self.config.rank == 0 else None
+        self.metrics_writer.write({'record': 'checkpoint', 'step': self.step, 'path': str(checkpoint_dir),
+                                   'checkpoint_sha256': ckpt_sha,
+                                   'blocking_save_s': total, 'total_save_s': total})
+
+    def _load_training_state(self, checkpoint_path):
+        """Restore model + optimizer + LR schedule + step + data cursor + RNG from save_checkpoint."""
+        if self.device.type == 'tpu':
+            from distributed.tpu_checkpoint import load_training_state_tpu
+            return load_training_state_tpu(self, checkpoint_path, lbva_metrics, logger)
+        checkpoint_dir = Path(checkpoint_path)
+        meta_path = checkpoint_dir / "meta.json"
+        if not meta_path.exists():
+            if self.config.rank == 0:
+                logger.warning(f"Training state not found: {meta_path}, starting from step 0 "
+                               f"with weights from {checkpoint_dir / 'transformer'}")
             return
-
+        with open(meta_path) as f:
+            meta = json.load(f)
+        self.resumed_checkpoint_sha256 = lbva_metrics.checkpoint_sha256(checkpoint_dir)
         if self.config.rank == 0:
-            logger.info(f"Loading training state from {training_state_path}")
+            logger.info(f"Loading training state from {checkpoint_dir}")
 
-        # All ranks load the training state directly
-        training_state = torch.load(training_state_path, map_location='cpu', weights_only=False)
+        state = self._training_state_dicts()
+        ckpt_path = str(checkpoint_dir / "training_state")
+        # Parameters that never receive a gradient (condition_embedder_action.text_embedder is
+        # unused by forward_train) have no AdamW state in the saved run, but the load template
+        # initializes one for every parameter. Those entries are never read (AdamW skips params
+        # with grad None), so they may stay at their template values; any other missing key is
+        # a real error.
+        saved_keys = set(dcp.FileSystemReader(ckpt_path).read_metadata().state_dict_metadata)
 
-        # All ranks load optimizer state (required for FSDP)
-        set_optimizer_state_dict(
-            self.transformer, self.optimizer,
-            optim_state_dict=training_state['optimizer_state_dict'],
-            options=StateDictOptions(full_state_dict=True, strict=False)
-        )
-        self.step = training_state.get('step', 0)
+        def _flat(d, prefix):
+            for k, v in d.items():
+                key = f"{prefix}.{k}"
+                if isinstance(v, dict):
+                    yield from _flat(v, key)
+                else:
+                    yield key
+        stateless = set()
+        for fqn, st in state['optim']['state'].items():
+            prefix = f"optim.state.{fqn}"
+            if not any(s.startswith(prefix + ".") for s in saved_keys):
+                stateless.add(fqn)
+        missing = [k[1:] for k in _flat({'model': state['model'], 'optim': {'state': state['optim']['state']}}, '')
+                   if k[1:] not in saved_keys]
+        bad = [k for k in missing
+               if not any(k.startswith(f"optim.state.{fqn}.") for fqn in stateless)]
+        if bad:
+            raise RuntimeError(f"checkpoint {ckpt_path} lacks keys: {bad[:10]}")
+        dcp.load(state, checkpoint_id=ckpt_path,
+                 planner=dcp.DefaultLoadPlanner(allow_partial_load=bool(missing)))
+        set_model_state_dict(self.transformer, state['model'])
+        set_optimizer_state_dict(self.transformer, self.optimizer, optim_state_dict=state['optim'])
+        self.lr_scheduler.load_state_dict(meta['lr_scheduler'])
+        self.step = int(meta['step'])
+        self.start_step = self.step
+
+        rng_file = checkpoint_dir / "rng" / f"rank{self.config.rank}.pt"
+        if rng_file.exists() and meta.get('world_size') == self.config.world_size:
+            rng = torch.load(rng_file, weights_only=False)
+            torch.set_rng_state(rng['cpu'])
+            if 'cuda' in rng and device_type() == 'cuda':
+                torch.cuda.set_rng_state(rng['cuda'])
+
+        if self.sample_order == 'upstream' and self.config.rank == 0:
+            logger.warning("sample_order='upstream' cannot restore the data cursor exactly")
+        self._build_loader(start_step=int(meta['data_cursor_step']))
 
         if self.config.rank == 0:
             logger.info(f"Training state loaded, resuming from step {self.step}")
@@ -419,10 +798,17 @@ class Trainer:
         if dist.is_initialized():
             dist.barrier()
 
+    # ------------------------------------------------------------------ loop
+
     def train(self):
         """Main training loop - train by steps instead of epochs."""
         logger.info(f"Starting training for {self.config.num_steps} steps...")
         self.transformer.train()
+        stop_after = getattr(self.config, 'stop_after_steps', None)
+        eval_interval = getattr(self.config, 'eval_interval', None)
+        wall_t0 = time.perf_counter()
+        step_times = {}
+        seq_lens_seen = set()
 
         progress_bar = tqdm(
             total=self.config.num_steps,
@@ -433,20 +819,31 @@ class Trainer:
             initial=self.step
         )
 
+        if getattr(self.config, 'eval_at_start', False):
+            self.evaluate()
+
         self.optimizer.zero_grad()
         accumulated_latent_losses = []
         accumulated_action_losses = []
+        accumulated_info = []
         step_in_accumulation = 0
+        data_time = 0.0
+        steps_this_run = 0
+        reset_peak_memory_stats()
+        step_t0 = time.perf_counter()
 
         while self.step < self.config.num_steps:
             # Get next batch (handles epoch reset automatically)
+            t_data = time.perf_counter()
             batch = self._get_next_batch()
+            data_time += time.perf_counter() - t_data
             
             losses = self._train_step(batch, step_in_accumulation)
             
             # Accumulate losses for logging
             accumulated_latent_losses.append(losses['latent_loss'])
             accumulated_action_losses.append(losses['action_loss'])
+            accumulated_info.append(losses['info'])
             step_in_accumulation += 1
 
             # Log and checkpoint when optimizer steps
@@ -459,24 +856,33 @@ class Trainer:
                 max_latent_loss_show = dist_max(torch.stack(accumulated_latent_losses).sum()).detach().cpu().item()
                 max_action_loss_show = dist_max(torch.stack(accumulated_action_losses).sum()).detach().cpu().item()
 
+                synchronize()
+                step_time = time.perf_counter() - step_t0
+                info_all = [accumulated_info]
+                if dist.is_initialized():
+                    info_all = [None] * self.config.world_size
+                    dist.all_gather_object(info_all, accumulated_info)
+                peak_mem = max_memory_allocated_gib()
+
                 # Clear accumulated losses
                 accumulated_latent_losses = []
                 accumulated_action_losses = []
+                rank0_info = accumulated_info[0]
+                accumulated_info = []
                 step_in_accumulation = 0
 
-                torch.cuda.synchronize()
                 if self.step % self.config.gc_interval == 0:
-                    torch.cuda.empty_cache()
+                    empty_cache()
                     gc.collect()
 
+                total_norm_f = lbva_metrics.to_float(losses['total_norm'])
                 if self.config.rank == 0:
-                    total_norm = losses['total_norm']
                     progress_bar.n += 1
                     progress_bar.set_postfix({
                         'latent_loss': f'{latent_loss_show:.4f}',
                         'action_loss': f'{action_loss_show:.4f}',
                         'step': self.step,
-                        'grad_norm': f'{total_norm.item():.2f}',
+                        'grad_norm': f'{total_norm_f:.2f}',
                         'lr': f'{lr:.2e}'
                     })
                     if self.config.enable_wandb:
@@ -485,27 +891,150 @@ class Trainer:
                             'loss_metrics/global_avg_action_loss': action_loss_show,
                             'loss_metrics/global_max_video_loss': max_latent_loss_show,
                             'loss_metrics/global_max_action_loss': max_action_loss_show,
-                            'grad_norm': total_norm.item(),
+                            'grad_norm': total_norm_f,
                             'lr': lr,
                         }, step=self.step)
+
+                # Global (micro, rank) order, matching the keyed noise positions.
+                micro = [info_all[r][m] for m in range(len(info_all[0])) for r in range(len(info_all))]
+                tokens = sum(i['seq_len_unpadded'] for i in micro)
+                recompiles, graph_breaks = lbva_metrics.compile_stats()
+                seq_lens_seen.update(i['seq_len'] for i in micro)
+                step_times[self.step] = step_time
+                vals = [latent_loss_show, action_loss_show, total_norm_f]
+                if self.attn_mode == 'tpu_df':
+                    # Sum of squared pad row grads over micro batches and ranks; 0.0 when no padding.
+                    acc = getattr(self, '_pad_grad_sq_acc', None)
+                    acc = torch.zeros((), device=self.device) if acc is None else acc.reshape(())
+                    if dist.is_initialized():
+                        dist.all_reduce(acc, op=dist.ReduceOp.SUM)
+                    pad_region_grad_norm = float(acc.sqrt().cpu())
+                    self._pad_grad_sq_acc = None
+                    self.metrics_writer.write({
+                        'record': 'train_step',
+                        'step': self.step,
+                        'latent_loss': latent_loss_show,
+                        'action_loss': action_loss_show,
+                        'loss': latent_loss_show + action_loss_show,
+                        'latent_loss_max': max_latent_loss_show,
+                        'action_loss_max': max_action_loss_show,
+                        'grad_norm': total_norm_f,
+                        'lr': losses['lr_applied'],
+                        'step_time_s': step_time,
+                        'data_time_s': data_time,
+                        'seq_len': rank0_info['seq_len'],
+                        'seq_len_unpadded': rank0_info['seq_len_unpadded'],
+                        'seq_len_max': max(i['seq_len'] for i in micro),
+                        'tokens': tokens,
+                        'tokens_per_s': tokens / step_time if step_time > 0 else None,
+                        'chunk_size': rank0_info['chunk_size'],
+                        'window_size': rank0_info['window_size'],
+                        'sample_ids': [s for i in micro for s in i.get('sample_ids', [])],
+                        'actions_mask_applied': True,
+                        'nonfinite': sum(not math.isfinite(v) for v in vals),
+                        'peak_mem_gib': peak_mem,
+                        'recompiles': recompiles,
+                        'graph_breaks': graph_breaks,
+                        'pad_region_grad_norm': pad_region_grad_norm,
+                    })
+                elif self.attn_mode != 'tpu_df':
+                    self.metrics_writer.write({
+                        'record': 'train_step',
+                        'step': self.step,
+                        'latent_loss': latent_loss_show,
+                        'action_loss': action_loss_show,
+                        'loss': latent_loss_show + action_loss_show,
+                        'latent_loss_max': max_latent_loss_show,
+                        'action_loss_max': max_action_loss_show,
+                        'grad_norm': total_norm_f,
+                        'lr': losses['lr_applied'],
+                        'step_time_s': step_time,
+                        'data_time_s': data_time,
+                        'seq_len': rank0_info['seq_len'],
+                        'seq_len_unpadded': rank0_info['seq_len_unpadded'],
+                        'seq_len_max': max(i['seq_len'] for i in micro),
+                        'tokens': tokens,
+                        'tokens_per_s': tokens / step_time if step_time > 0 else None,
+                        'chunk_size': rank0_info['chunk_size'],
+                        'window_size': rank0_info['window_size'],
+                        'sample_ids': [s for i in micro for s in i.get('sample_ids', [])],
+                        'actions_mask_applied': True,
+                        'nonfinite': sum(not math.isfinite(v) for v in vals),
+                        'peak_mem_gib': peak_mem,
+                        'recompiles': recompiles,
+                        'graph_breaks': graph_breaks,
+                        'pad_region_grad_norm': None,
+                    })
                 
                 self.step += 1
+                steps_this_run += 1
                 
-                if self.step % self.config.save_interval == 0:
+                save_steps = getattr(self.config, 'save_steps', None)
+                should_save = (self.step in save_steps) if save_steps is not None else (self.step % self.config.save_interval == 0)
+                if should_save:
                     if self.config.rank == 0:
                         logger.info(f"Starting save model at step {self.step}")
                     self.save_checkpoint()
+                if self.device.type == 'tpu':
+                    from distributed.tpu_checkpoint import poll_async_saves
+                    poll_async_saves(self, wait=False)
+                if eval_interval and self.step % eval_interval == 0:
+                    self.evaluate()
+
+                if stop_after is not None and steps_this_run >= stop_after:
+                    if self.config.rank == 0:
+                        logger.info(f"stop_after_steps={stop_after} reached at step {self.step}")
+                    break
+
+                data_time = 0.0
+                reset_peak_memory_stats()
 
             if dist.is_initialized():
                 dist.barrier()
+            if step_in_accumulation == 0:
+                step_t0 = time.perf_counter()
 
+        if self.device.type == 'tpu':
+            from distributed.tpu_checkpoint import poll_async_saves
+            poll_async_saves(self, wait=True)
         progress_bar.close()
+        window = [t for s, t in step_times.items() if 5 <= s <= 20]
+        recompiles, graph_breaks = lbva_metrics.compile_stats()
+        self.metrics_writer.write({
+            'record': 'summary',
+            'steps_done': steps_this_run,
+            'final_step': self.step,
+            'median_step_time_s_5_20': statistics.median(window) if window else None,
+            'median_step_time_s_all_after_5': (statistics.median([t for s, t in step_times.items() if s >= 5])
+                                               if any(s >= 5 for s in step_times) else None),
+            'distinct_buckets_seen': len(seq_lens_seen),
+            'seq_lens_seen': sorted(seq_lens_seen),
+            'recompiles': recompiles,
+            'graph_breaks': graph_breaks,
+            'oom_events': 0,
+            'wall_s': time.perf_counter() - wall_t0,
+        })
+        self.metrics_writer.close()
         logger.info("Training completed!")
+
+
+def _parse_override(text):
+    key, sep, raw = text.partition('=')
+    if not sep:
+        raise argparse.ArgumentTypeError(f"--set expects key=value, got {text!r}")
+    try:
+        value = ast.literal_eval(raw)
+    except (ValueError, SyntaxError):
+        value = raw
+    return key.strip(), value
 
 
 def run(args):
     """Main entry point."""
     config = VA_CONFIGS[args.config_name]
+    config.config_name = args.config_name
+    for key, value in args.set or []:
+        config[key] = value
 
     rank = int(os.getenv("RANK", 0))
     local_rank = int(os.environ.get('LOCAL_RANK', 0))
@@ -525,7 +1054,13 @@ def run(args):
         logger.info(f"World size: {world_size}, Local rank: {local_rank}")
 
     trainer = Trainer(config)
-    trainer.train()
+    if args.eval_only:
+        trainer.evaluate()
+    else:
+        trainer.train()
+    if dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 def main():
@@ -542,6 +1077,17 @@ def main():
         type=str,
         default=None,
         help="Root directory for saving checkpoints",
+    )
+    parser.add_argument(
+        "--set",
+        type=_parse_override,
+        action="append",
+        help="Override a config field, e.g. --set num_steps=20 --set pack_root=/data/packs (repeatable)",
+    )
+    parser.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="Run the held-out evaluation once (honours --set resume_from=...) and exit",
     )
 
     args = parser.parse_args()

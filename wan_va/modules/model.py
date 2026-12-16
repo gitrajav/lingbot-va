@@ -28,8 +28,12 @@ from functools import partial
 
 try:
     from flash_attn_interface import flash_attn_func
-except:
-    from flash_attn import flash_attn_func
+except ImportError:
+    try:
+        from flash_attn import flash_attn_func
+    except ImportError:
+        # Only attn_mode='flashattn' needs it; training uses 'flex'.
+        flash_attn_func = None
 
 __all__ = ['WanTransformer3DModel']
 
@@ -276,6 +280,9 @@ class WanRotaryPosEmbed(nn.Module):
         return f_freqs_base, h_freqs_base, w_freqs_base
 
     def forward(self, grid_ids):
+        if torch.device(grid_ids.device).type == 'tpu':
+            from .tpu_rope import forward_real_rope
+            return forward_real_rope(self, grid_ids)
         with torch.no_grad():
             f_freqs = grid_ids[:, 0, :].unsqueeze(-1) * self.f_freqs_base.to(grid_ids.device)
             h_freqs = grid_ids[:, 1, :].unsqueeze(-1) * self.h_freqs_base.to(grid_ids.device)
@@ -302,9 +309,15 @@ class WanAttention(torch.nn.Module):
         if attn_mode == 'torch':
             self.attn_op = custom_sdpa
         elif attn_mode == 'flashattn':
+            if flash_attn_func is None:
+                raise ImportError(
+                    "attn_mode='flashattn' requires flash_attn or flash_attn_interface")
             self.attn_op = flash_attn_func
         elif attn_mode == 'flex':
             self.attn_op = FlexAttnFunc(cross_attention_dim_head is not None)
+        elif attn_mode == 'tpu_df':
+            from .tpu_attention_torch import TpuDfAttnFunc
+            self.attn_op = TpuDfAttnFunc(cross_attention_dim_head is not None)
         else:
             raise ValueError(
                 f"Unsupported attention mode: {attn_mode}, only support torch and flashattn"
@@ -432,6 +445,9 @@ class WanAttention(torch.nn.Module):
         if rotary_emb is not None:
 
             def apply_rotary_emb(x, freqs):
+                if freqs.device.type == 'tpu':
+                    from .tpu_rope import apply_rotary_emb_real
+                    return apply_rotary_emb_real(x, freqs)
                 x_out = torch.view_as_complex(
                     x.to(torch.float64).reshape(x.shape[0], x.shape[1],
                                                 x.shape[2], -1, 2))
@@ -521,6 +537,12 @@ class WanTransformerBlock(nn.Module):
         update_cache=0,
         cache_name='pos',
     ) -> torch.Tensor:
+        if self.attn_mode == 'tpu_df':
+            if isinstance(cache_name, tuple):
+                from . import tpu_adaln
+                return tpu_adaln.transformer_block_forward(
+                    self, hidden_states, encoder_hidden_states, temb,
+                    rotary_emb, cache_name, update_cache=update_cache)
         temb_scale_shift_table = self.scale_shift_table[None] + temb.float()
         shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = \
             rearrange(temb_scale_shift_table, 'b l n c -> b n l c').chunk(6, dim=1)
@@ -736,25 +758,43 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         action_time_steps = torch.cat(
             [action_dict['timesteps'].flatten(0, 1), action_dict['cond_timesteps'].flatten(0, 1)]
         )[None]
-        latent_temb, latent_timestep_proj =self._time_embed(latent_time_steps, 
-                        latent_dict['noisy_latents'].shape[-2], 
-                        latent_dict['noisy_latents'].shape[-1], 
-                        dtype=hidden_states.dtype, 
-                        action_mode=False)
-        action_temb, action_timestep_proj = self._time_embed(action_time_steps,
-                        action_dict['noisy_latents'].shape[-2], 
-                        action_dict['noisy_latents'].shape[-1], 
-                        dtype=hidden_states.dtype, 
-                        action_mode=True)
-        temb = torch.cat([latent_temb, action_temb], dim=1)
-        timestep_proj = torch.cat([latent_timestep_proj, action_timestep_proj], dim=1)
+        if self.blocks[0].attn_mode == 'tpu_df':
+            from . import tpu_adaln
+            s_lat = ((latent_dict['noisy_latents'].shape[-2] // self.patch_size[1])
+                     * (latent_dict['noisy_latents'].shape[-1] // self.patch_size[2]))
+            s_act = (action_dict['noisy_latents'].shape[-2]
+                     * action_dict['noisy_latents'].shape[-1])
+            latent_temb, latent_tproj = self.condition_embedder(
+                latent_time_steps, dtype=hidden_states.dtype)
+            latent_tproj = latent_tproj.unflatten(2, (6, -1))
+            action_temb, action_tproj = self.condition_embedder_action(
+                action_time_steps, dtype=hidden_states.dtype)
+            action_tproj = action_tproj.unflatten(2, (6, -1))
+        elif self.blocks[0].attn_mode != 'tpu_df':
+            latent_temb, latent_timestep_proj =self._time_embed(latent_time_steps, 
+                            latent_dict['noisy_latents'].shape[-2], 
+                            latent_dict['noisy_latents'].shape[-1], 
+                            dtype=hidden_states.dtype, 
+                            action_mode=False)
+            action_temb, action_timestep_proj = self._time_embed(action_time_steps,
+                            action_dict['noisy_latents'].shape[-2], 
+                            action_dict['noisy_latents'].shape[-1], 
+                            dtype=hidden_states.dtype, 
+                            action_mode=True)
+            temb = torch.cat([latent_temb, action_temb], dim=1)
+            timestep_proj = torch.cat([latent_timestep_proj, action_timestep_proj], dim=1)
 
         total_length = hidden_states.shape[1]
-        padded_length = (128 - total_length % 128) % 128
+        if self.blocks[0].attn_mode == 'tpu_df':
+            from . import tpu_attention
+            padded_length = (tpu_attention.ALIGN - total_length % tpu_attention.ALIGN) % tpu_attention.ALIGN
+        elif self.blocks[0].attn_mode != 'tpu_df':
+            padded_length = (128 - total_length % 128) % 128
         hidden_states = F.pad(hidden_states, (0, 0, 0, padded_length))
         rotary_emb = F.pad(rotary_emb, (0, 0, 0, 0, 0, padded_length))
-        temb = F.pad(temb, (0, 0, 0, padded_length))
-        timestep_proj = F.pad(timestep_proj, (0, 0, 0, 0, 0, padded_length))
+        if self.blocks[0].attn_mode != 'tpu_df':
+            temb = F.pad(temb, (0, 0, 0, padded_length))
+            timestep_proj = F.pad(timestep_proj, (0, 0, 0, 0, 0, padded_length))
 
         split_list = [latent_hidden_states.shape[1], 
                       condition_latent_hidden_states.shape[1], 
@@ -762,29 +802,69 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                       condition_action_hidden_states.shape[1],
                       padded_length]
 
-        FlexAttnFunc.init_mask(latent_dict['noisy_latents'].shape, 
-                               action_dict['noisy_latents'].shape, 
-                               padded_length, 
-                               input_dict["chunk_size"],
-                               window_size=input_dict['window_size'],
-                               patch_size=self.patch_size,
-                               device=hidden_states.device
-                               )
+        if self.blocks[0].attn_mode == 'tpu_df':
+            from .tpu_attention_torch import TpuDfAttnFunc
+            # Padding isolation guardrail: gradient reaching the pad rows of the padded token
+            # stream (must be exactly 0 if no real token attends to or is affected by padding).
+            if padded_length > 0 and hidden_states.requires_grad:
+                self._pad_grad_sq = None
+                n_pad = padded_length
 
-        for block in self.blocks:
-            hidden_states = block(hidden_states,
-                                         text_hidden_states,
-                                         timestep_proj,
-                                         rotary_emb,
-                                         update_cache=False)
-        temb_scale_shift_table = self.scale_shift_table[None] + temb[:, :, None, ...]
-        shift, scale = rearrange(temb_scale_shift_table,
-                                 'b l n c -> b n l c').chunk(2, dim=1)
-        shift = shift.to(hidden_states.device).squeeze(1)
-        scale = scale.to(hidden_states.device).squeeze(1)
-        hidden_states = (self.norm_out(hidden_states.float()) *
-                                (1. + scale) +
-                                shift).type_as(hidden_states)
+                def _pad_hook(g):
+                    self._pad_grad_sq = g[:, -n_pad:].float().pow(2).sum()
+                    return g
+                hidden_states.register_hook(_pad_hook)
+            TpuDfAttnFunc.init_mask(latent_dict['noisy_latents'].shape,
+                                    action_dict['noisy_latents'].shape,
+                                    padded_length,
+                                    input_dict["chunk_size"],
+                                    window_size=input_dict['window_size'],
+                                    patch_size=self.patch_size,
+                                    device=hidden_states.device)
+        elif self.blocks[0].attn_mode != 'tpu_df':
+            FlexAttnFunc.init_mask(latent_dict['noisy_latents'].shape, 
+                                   action_dict['noisy_latents'].shape, 
+                                   padded_length, 
+                                   input_dict["chunk_size"],
+                                   window_size=input_dict['window_size'],
+                                   patch_size=self.patch_size,
+                                   device=hidden_states.device
+                                   )
+
+        if self.blocks[0].attn_mode == 'tpu_df':
+            import os
+            if os.environ.get("LBVA_TPU_RESHARD_AFTER_FWD", "auto") == "auto":
+                reshard_this_step = hidden_states.shape[1] > 65536
+                for blk in self.blocks:
+                    if hasattr(blk, "set_reshard_after_forward"):
+                        blk.set_reshard_after_forward(reshard_this_step)
+            adaln_spec = (latent_tproj.shape[1], s_lat, action_tproj.shape[1], s_act, padded_length)
+            tproj_cat = torch.cat([latent_tproj, action_tproj], dim=1)
+            for block in self.blocks:
+                hidden_states = block(hidden_states,
+                                             text_hidden_states,
+                                             tproj_cat,
+                                             rotary_emb,
+                                             update_cache=False,
+                                             cache_name=adaln_spec)
+            hidden_states = tpu_adaln.apply_final_norm_out(
+                hidden_states, self.norm_out, self.scale_shift_table,
+                latent_temb, action_temb, s_lat, s_act, padded_length)
+        elif self.blocks[0].attn_mode != 'tpu_df':
+            for block in self.blocks:
+                hidden_states = block(hidden_states,
+                                             text_hidden_states,
+                                             timestep_proj,
+                                             rotary_emb,
+                                             update_cache=False)
+            temb_scale_shift_table = self.scale_shift_table[None] + temb[:, :, None, ...]
+            shift, scale = rearrange(temb_scale_shift_table,
+                                     'b l n c -> b n l c').chunk(2, dim=1)
+            shift = shift.to(hidden_states.device).squeeze(1)
+            scale = scale.to(hidden_states.device).squeeze(1)
+            hidden_states = (self.norm_out(hidden_states.float()) *
+                                    (1. + scale) +
+                                    shift).type_as(hidden_states)
         latent_hidden_states, _, action_hidden_states, _, _ = torch.split(hidden_states, split_list, dim=1)
         latent_hidden_states = self.proj_out(latent_hidden_states)
         latent_hidden_states = rearrange(latent_hidden_states,

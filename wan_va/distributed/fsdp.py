@@ -4,6 +4,8 @@ import gc
 import torch
 from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
 
+from .device import empty_cache
+
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper as ptd_checkpoint_wrapper,
 )
@@ -11,7 +13,26 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 def apply_ac(model):
     """Apply activation checkpointing to the model."""
     for layer_id, transformer_block in enumerate(model.blocks):
-        transformer_block = ptd_checkpoint_wrapper(transformer_block, preserve_rng_state=False)
+        if torch.accelerator.current_accelerator() is not None and torch.accelerator.current_accelerator().type == "tpu":
+            import os
+            if layer_id == 0:
+                torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 32)
+                torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
+            compile_mode = os.environ.get("LBVA_TPU_COMPILE", "inside_ac")
+            ac_mode = os.environ.get("LBVA_TPU_AC_MODE", "adaptive")
+            if ac_mode == "adaptive":
+                from .tpu_ac import TpuAdaptiveAcBlock
+                transformer_block = TpuAdaptiveAcBlock(
+                    transformer_block, layer_id=layer_id, compile_block=(compile_mode != "off")
+                )
+            else:
+                if compile_mode == "inside_ac":
+                    transformer_block = torch.compile(transformer_block, backend="tpu", fullgraph=True)
+                transformer_block = ptd_checkpoint_wrapper(transformer_block, preserve_rng_state=False)
+                if compile_mode == "outside_ac":
+                    transformer_block = torch.compile(transformer_block, backend="tpu", fullgraph=True)
+        elif torch.accelerator.current_accelerator() is None or torch.accelerator.current_accelerator().type != "tpu":
+            transformer_block = ptd_checkpoint_wrapper(transformer_block, preserve_rng_state=False)
         model.blocks[layer_id] = transformer_block
 
 
@@ -25,17 +46,37 @@ def shard_model(model,
     )
     fsdp_config = {"mp_policy": mp_policy, "reshard_after_forward": True}
 
-    for block in model.blocks:
-        fully_shard(block.attn1, **fsdp_config)
-        fully_shard(block.attn2, **fsdp_config)
-        fully_shard(block.ffn, **fsdp_config)
-        fully_shard(block, **fsdp_config)
-
-    fully_shard(model, **fsdp_config)
-    return model
+    if torch.accelerator.current_accelerator() is not None and torch.accelerator.current_accelerator().type == "tpu":
+        import os
+        fsdp_gran = os.environ.get("LBVA_TPU_FSDP", "30")
+        reshard_env = os.environ.get("LBVA_TPU_RESHARD_AFTER_FWD", "auto")
+        tpu_fsdp_cfg = {"mp_policy": mp_policy, "reshard_after_forward": (reshard_env != "0")}
+        for block in model.blocks:
+            if fsdp_gran == "120":
+                fully_shard(block.attn1, **tpu_fsdp_cfg)
+                fully_shard(block.attn2, **tpu_fsdp_cfg)
+                fully_shard(block.ffn, **tpu_fsdp_cfg)
+            fully_shard(block, **tpu_fsdp_cfg)
+        fully_shard(model, **tpu_fsdp_cfg)
+        if os.environ.get("LBVA_TPU_FSDP_PREFETCH", "0") == "1":
+            n_pf = int(os.environ.get("LBVA_TPU_FSDP_PREFETCH_N", "1"))
+            blocks = list(model.blocks)
+            for i in range(len(blocks) - 1):
+                blocks[i].set_modules_to_forward_prefetch(blocks[i + 1:i + 1 + n_pf])
+            for i in range(len(blocks) - 1, 0, -1):
+                blocks[i].set_modules_to_backward_prefetch(blocks[max(0, i - n_pf):i][::-1])
+        return model
+    elif torch.accelerator.current_accelerator() is None or torch.accelerator.current_accelerator().type != "tpu":
+        for block in model.blocks:
+            fully_shard(block.attn1, **fsdp_config)
+            fully_shard(block.attn2, **fsdp_config)
+            fully_shard(block.ffn, **fsdp_config)
+            fully_shard(block, **fsdp_config)
+        fully_shard(model, **fsdp_config)
+        return model
 
 
 def free_model(model):
     del model
     gc.collect()
-    torch.cuda.empty_cache()
+    empty_cache()
