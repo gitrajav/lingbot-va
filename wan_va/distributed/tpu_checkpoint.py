@@ -17,11 +17,13 @@ Background phase (daemon=False worker thread per rank):
   - Rank 0 waits for all world_size rank completion markers to record exact total_save_s.
   - Main thread logs completed record=='checkpoint' entries (thread-safe) and flushes before exit.
 """
+import atexit
 import json
 import os
 import shutil
 import threading
 import time
+import warnings
 from pathlib import Path
 
 import torch
@@ -33,19 +35,31 @@ from torch.distributed.tensor import DTensor
 from .device import synchronize
 
 
-WRAPPER_SEGMENTS = (
-    "_fsdp_wrapped_module.",
-    "_checkpoint_wrapped_module.",
-    "_block.",
-    "_orig_mod.",
-    "module.",
-)
+WRAPPER_SEGMENTS = frozenset((
+    "_fsdp_wrapped_module",
+    "_checkpoint_wrapped_module",
+    "_block",
+    "_orig_mod",
+    "module",
+))
+
+_ACTIVE_STAGE_DIRS = set()
+_STAGE_LOCK = threading.Lock()
+
+
+def _cleanup_stage_dirs():
+    with _STAGE_LOCK:
+        dirs = list(_ACTIVE_STAGE_DIRS)
+        _ACTIVE_STAGE_DIRS.clear()
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+atexit.register(_cleanup_stage_dirs)
 
 
 def strip_wrapper_prefixes(key: str) -> str:
-    for seg in WRAPPER_SEGMENTS:
-        key = key.replace(seg, "")
-    return key
+    return ".".join(part for part in key.split(".") if part not in WRAPPER_SEGMENTS)
 
 
 def _copy_atomic(src: Path, dst: Path):
@@ -57,10 +71,13 @@ def _copy_atomic(src: Path, dst: Path):
 
 def _get_tpu_rng_state():
     try:
+        acc_rng = getattr(getattr(torch, "accelerator", None), "random", None)
+        if acc_rng is not None and hasattr(acc_rng, "get_rng_state"):
+            return acc_rng.get_rng_state()
         if hasattr(torch, "tpu") and hasattr(torch.tpu, "get_rng_state"):
             return torch.tpu.get_rng_state()
-    except Exception:
-        pass
+    except Exception as exc:
+        warnings.warn(f"Failed to capture TPU RNG state: {exc}", RuntimeWarning, stacklevel=2)
     return None
 
 
@@ -68,10 +85,14 @@ def _set_tpu_rng_state(state):
     if state is None:
         return
     try:
+        acc_rng = getattr(getattr(torch, "accelerator", None), "random", None)
+        if acc_rng is not None and hasattr(acc_rng, "set_rng_state"):
+            acc_rng.set_rng_state(state)
+            return
         if hasattr(torch, "tpu") and hasattr(torch.tpu, "set_rng_state"):
             torch.tpu.set_rng_state(state)
-    except Exception:
-        pass
+    except Exception as exc:
+        warnings.warn(f"Failed to restore TPU RNG state: {exc}", RuntimeWarning, stacklevel=2)
 
 
 def poll_async_saves(trainer, wait: bool = False):
@@ -177,37 +198,48 @@ def save_checkpoint_tpu(trainer, lbva_metrics, logger):
     ts_meta_bytes = None
     config_bytes = None
     ckpt_sha = None
+    same_dir = stage_dir.resolve() == checkpoint_dir.resolve()
     if rank == 0:
         stage_dir.mkdir(parents=True, exist_ok=True)
-        (stage_dir / "training_state").mkdir(parents=True, exist_ok=True)
+        if not same_dir:
+            with _STAGE_LOCK:
+                _ACTIVE_STAGE_DIRS.add(stage_dir)
         config_dict = dict(trainer.transformer.config)
         config_dict.pop("_name_or_path", None)
         config_dict["attn_mode"] = "flex"
         config_bytes = (json.dumps(config_dict, indent=2) + "\n").encode("utf-8")
 
-        meta = {
-            "step": step,
-            "data_cursor_step": step,
-            "seed": trainer.seed,
-            "lr_scheduler": trainer.lr_scheduler.state_dict(),
-            "world_size": world_size,
-            "sample_order": trainer.sample_order,
-            "run_id": trainer.run_id,
-            "git_sha": trainer.git_sha,
-            "format": "tpu_sharded_v1",
-        }
-        meta_bytes = (json.dumps(meta, indent=2, default=str) + "\n").encode("utf-8")
-        ts_meta = {
-            "format": "tpu_sharded_v1",
-            "world_size": world_size,
-            "step": step,
-            "num_tensors": len(param_meta),
-            "tensors": {k: param_meta[k] for k in sorted(param_meta)},
-        }
-        ts_meta_bytes = (json.dumps(ts_meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        (stage_dir / "meta.json").write_bytes(meta_bytes)
-        (stage_dir / "training_state" / ".metadata").write_bytes(ts_meta_bytes)
-        ckpt_sha = lbva_metrics.checkpoint_sha256(stage_dir)
+        # Pre-create target subdirectories on rank 0 before the barrier so worker threads on
+        # all hosts do not race mkdir() over gcsfuse/NFS.
+        (checkpoint_dir / "transformer").mkdir(parents=True, exist_ok=True)
+        if save_state:
+            (stage_dir / "training_state").mkdir(parents=True, exist_ok=True)
+            (checkpoint_dir / "training_state").mkdir(parents=True, exist_ok=True)
+            (checkpoint_dir / "rng").mkdir(parents=True, exist_ok=True)
+            meta = {
+                "step": step,
+                "data_cursor_step": step,
+                "seed": trainer.seed,
+                "lr_scheduler": trainer.lr_scheduler.state_dict(),
+                "world_size": world_size,
+                "sample_order": trainer.sample_order,
+                "run_id": trainer.run_id,
+                "git_sha": trainer.git_sha,
+                "format": "tpu_sharded_v1",
+                "has_training_state": True,
+            }
+            meta_bytes = (json.dumps(meta, indent=2, default=str) + "\n").encode("utf-8")
+            ts_meta = {
+                "format": "tpu_sharded_v1",
+                "world_size": world_size,
+                "step": step,
+                "num_tensors": len(param_meta),
+                "tensors": {k: param_meta[k] for k in sorted(param_meta)},
+            }
+            ts_meta_bytes = (json.dumps(ts_meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            (stage_dir / "meta.json").write_bytes(meta_bytes)
+            (stage_dir / "training_state" / ".metadata").write_bytes(ts_meta_bytes)
+            ckpt_sha = lbva_metrics.checkpoint_sha256(stage_dir)
 
     if dist.is_initialized():
         dist.barrier()
@@ -231,24 +263,24 @@ def save_checkpoint_tpu(trainer, lbva_metrics, logger):
         "thread": None,
     }
 
-    same_dir = stage_dir.resolve() == checkpoint_dir.resolve()
+    if not same_dir:
+        with _STAGE_LOCK:
+            _ACTIVE_STAGE_DIRS.add(stage_dir)
 
     def _bg_worker():
+        ts_dir = checkpoint_dir / "training_state"
         try:
-            (stage_dir / "training_state").mkdir(parents=True, exist_ok=True)
-            (stage_dir / "rng").mkdir(parents=True, exist_ok=True)
-            (checkpoint_dir / "training_state").mkdir(parents=True, exist_ok=True)
-            (checkpoint_dir / "rng").mkdir(parents=True, exist_ok=True)
-
             if save_state:
+                (stage_dir / "training_state").mkdir(parents=True, exist_ok=True)
+                (stage_dir / "rng").mkdir(parents=True, exist_ok=True)
                 shard_local = stage_dir / "training_state" / f"rank{rank}.pt"
                 torch.save({"model": local_model, "optim": local_optim}, shard_local)
                 rng_local = stage_dir / "rng" / f"rank{rank}.pt"
                 torch.save(rng_state, rng_local)
                 if not same_dir:
-                    shutil.copyfile(shard_local, checkpoint_dir / "training_state" / f"rank{rank}.pt")
+                    shutil.copyfile(shard_local, ts_dir / f"rank{rank}.pt")
                     shutil.copyfile(rng_local, checkpoint_dir / "rng" / f"rank{rank}.pt")
-                (checkpoint_dir / "training_state" / f".done_r{rank}").write_text("ok\n")
+                (ts_dir / f".done_r{rank}").write_text("ok\n")
 
             if rank == 0:
                 tf_stage = stage_dir / "transformer"
@@ -258,34 +290,56 @@ def save_checkpoint_tpu(trainer, lbva_metrics, logger):
                 cfg_local = tf_stage / "config.json"
                 cfg_local.write_bytes(config_bytes)
                 if not same_dir:
-                    (checkpoint_dir / "transformer").mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(st_local, checkpoint_dir / "transformer" / "diffusion_pytorch_model.safetensors")
                     shutil.copyfile(cfg_local, checkpoint_dir / "transformer" / "config.json")
-                    _copy_atomic(stage_dir / "training_state" / ".metadata",
-                                 checkpoint_dir / "training_state" / ".metadata")
+                    if save_state:
+                        _copy_atomic(stage_dir / "training_state" / ".metadata", ts_dir / ".metadata")
                 if save_state:
                     deadline = time.perf_counter() + 1800.0
-                    markers = [checkpoint_dir / "training_state" / f".done_r{r}" for r in range(world_size)]
+                    expected = {f".done_r{r}" for r in range(world_size)}
                     while time.perf_counter() < deadline:
-                        if all(m.exists() for m in markers):
+                        try:
+                            entries = set(os.listdir(ts_dir))
+                        except OSError:
+                            entries = set()
+                        err_files = sorted(name for name in entries if name.startswith(".err_r"))
+                        if err_files:
+                            details = []
+                            for ef in err_files[:4]:
+                                try:
+                                    details.append(f"{ef}: {(ts_dir / ef).read_text().strip()}")
+                                except OSError:
+                                    details.append(ef)
+                            raise RuntimeError(f"remote rank checkpoint save failed: {'; '.join(details)}")
+                        if expected.issubset(entries):
                             break
-                        time.sleep(0.2)
+                        time.sleep(0.5)
                     else:
-                        missing = [m.name for m in markers if not m.exists()]
+                        entries = set(os.listdir(ts_dir)) if ts_dir.exists() else set()
+                        missing = sorted(expected - entries)
                         raise TimeoutError(f"timed out waiting for rank checkpoint shards: {missing}")
-                    for m in markers:
-                        m.unlink(missing_ok=True)
-                if not same_dir:
-                    _copy_atomic(stage_dir / "meta.json", checkpoint_dir / "meta.json")
+                    for name in expected:
+                        (ts_dir / name).unlink(missing_ok=True)
+                    if not same_dir:
+                        _copy_atomic(stage_dir / "meta.json", checkpoint_dir / "meta.json")
                 item["total_save_s"] = time.perf_counter() - t0
                 logger.info(
                     f"[tpu_ckpt] step={step} async sync complete: blocking={blocking_s:.2f}s "
                     f"total={item['total_save_s']:.2f}s dir={checkpoint_dir}"
                 )
-            if not same_dir:
-                shutil.rmtree(stage_dir, ignore_errors=True)
         except Exception as exc:
             item["error"] = exc
+            if save_state:
+                try:
+                    ts_dir.mkdir(parents=True, exist_ok=True)
+                    (ts_dir / f".err_r{rank}").write_text(f"{type(exc).__name__}: {exc}\n")
+                except OSError:
+                    pass
+        finally:
+            if not same_dir:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                with _STAGE_LOCK:
+                    _ACTIVE_STAGE_DIRS.discard(stage_dir)
 
     th = threading.Thread(target=_bg_worker, name=f"tpu_ckpt_s{step}_r{rank}", daemon=False)
     item["thread"] = th
@@ -305,6 +359,10 @@ def load_training_state_tpu(trainer, checkpoint_path, lbva_metrics, logger):
         return
     with open(meta_path) as f:
         meta = json.load(f)
+    if not meta.get("has_training_state", True):
+        if trainer.config.rank == 0:
+            logger.warning(f"Weights-only checkpoint at {checkpoint_dir}, starting from step 0")
+        return
     trainer.resumed_checkpoint_sha256 = lbva_metrics.checkpoint_sha256(checkpoint_dir)
     if trainer.config.rank == 0:
         logger.info(f"[tpu_ckpt] loading sharded training state from {checkpoint_dir} (sha={trainer.resumed_checkpoint_sha256})")

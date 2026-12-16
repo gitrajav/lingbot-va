@@ -37,6 +37,13 @@ def verify_small_case(B, LF, LH, LW, AF, AH, AW, chunk, window, bq, bkv):
         f"cap overflow: got {arrs['static_key']} vs expected {(code.numel(), bq, bkv, a_cap, p_cap)}"
     )
 
+    # Verify JAX Splash mask builder also supports asymmetric bq != bkv with padding.
+    w_fwd, w_dkv, sp_pcap = ta.splash_caps_for_shape(lat, act, pad, patch, bq=bq, bkv=bkv)
+    sp_arrs = ta.build_splash_mask_arrays(code, window, bq=bq, bkv=bkv, w_fwd=w_fwd, w_dkv=w_dkv, p_cap=sp_pcap)
+    assert sp_arrs["static_key"] == (code.numel(), bq, bkv, w_fwd, w_dkv, sp_pcap), (
+        f"splash cap overflow: got {sp_arrs['static_key']} vs expected {(code.numel(), bq, bkv, w_fwd, w_dkv, sp_pcap)}"
+    )
+
     fwd_m, dkv_m = ta.reconstruct_tokamax_masks(arrs, code, window)
     assert torch.equal(fwd_m, ref), f"Tokamax fwd mask mismatch (B={B},L={code.numel()},ch={chunk},win={window})"
     assert torch.equal(dkv_m, ref), f"Tokamax dkv mask mismatch (B={B},L={code.numel()},ch={chunk},win={window})"
@@ -62,6 +69,8 @@ def verify_small_case(B, LF, LH, LW, AF, AH, AW, chunk, window, bq, bkv):
 def verify_large_buckets():
     specs = [
         ("rt_nF030", (1, 48, 30, 24, 20), (1, 30, 30, 16, 1), 8192),
+        ("rt_F057", (1, 48, 57, 24, 20), (1, 30, 57, 16, 1), 15872),
+        ("rt_F062", (1, 48, 62, 24, 20), (1, 30, 62, 16, 1), 16896),
         ("rt_F201", (1, 48, 201, 24, 20), (1, 30, 201, 16, 1), 54784),
         ("rt_F224", (1, 48, 224, 24, 20), (1, 30, 224, 16, 1), 60928),
         ("lb_mc13xF94", (13, 48, 94, 8, 16), (13, 30, 94, 4, 1), 88064),
@@ -77,10 +86,14 @@ def verify_large_buckets():
         a_cap, p_cap = ta.tokamax_caps_for_shape(lat, act, pad, patch)
         keys = set()
         max_n_act = 0
+        # Exhaustively verify every window in 0..64 for tricky mid-length/multi-clip buckets,
+        # and dense sweep including non-power-of-two windows for all buckets.
+        full_sweep = label in ("rt_F057", "rt_F062", "lb_mc7xF199")
+        wins = tuple(range(0, 65)) if full_sweep else (0, 1, 4, 12, 19, 20, 23, 32, 47, 48, 63, 64)
         for ch in (1, 2, 3, 4):
             s, f, n, _ = ta.build_mask_ids(lat, act, pad, ch, patch)
             code = ta.encode_codes(s, f, n)
-            for win in (0, 4, 12, 20, 32, 48, 64):
+            for win in wins:
                 arrs = ta.build_tokamax_mask_arrays(code, win, a_cap=a_cap, p_cap=p_cap)
                 keys.add(arrs["static_key"])
                 n_f = int(arrs["fwd_num_active"].item())
@@ -100,10 +113,20 @@ def verify_large_buckets():
                     fwd_m, dkv_m = ta.reconstruct_tokamax_masks(sub_arrs, sub_code, win)
                     ref = upstream_self(sub_s, sub_f, sub_n, win)
                     assert torch.equal(fwd_m, ref) and torch.equal(dkv_m, ref)
-        assert len(keys) == 1, f"{label}: expected 1 static key across 28 (ch,win) pairs, got {keys}"
+        assert len(keys) == 1, f"{label}: expected 1 static key across {4 * len(wins)} (ch,win) pairs, got {keys}"
+        if full_sweep:
+            w_fwd, w_dkv, sp_pcap = ta.splash_caps_for_shape(lat, act, pad, patch)
+            s_keys = set()
+            for ch in (1, 2, 3, 4):
+                s, f, n, _ = ta.build_mask_ids(lat, act, pad, ch, patch)
+                code = ta.encode_codes(s, f, n)
+                for win in (0, 19, 20, 23, 47, 64):
+                    s_arrs = ta.build_splash_mask_arrays(code, win, w_fwd=w_fwd, w_dkv=w_dkv, p_cap=sp_pcap)
+                    s_keys.add(s_arrs["static_key"])
+            assert len(s_keys) == 1, f"{label}: JAX Splash cap overflow: {s_keys}"
         smem_kb = (6 * a_cap * 4) / 1024.0
         print(f"BUCKET {label:12s} L={target_L:6d} a_cap={a_cap:5d} max_n_act={max_n_act:5d} "
-              f"p_cap={p_cap:4d} smem_6x_i32={smem_kb:6.1f}KB keys=1 OK")
+              f"p_cap={p_cap:4d} smem_6x_i32={smem_kb:6.1f}KB keys=1 ({4 * len(wins)} pairs) OK")
 
 
 def main():

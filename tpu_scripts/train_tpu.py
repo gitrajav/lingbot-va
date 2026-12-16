@@ -11,9 +11,11 @@ for MASTER_ADDR (IPv6-only TPU pods) and builds TORCH_TPU_SLICEBUILDER_ADDRESSES
 """
 import argparse
 import os
+import signal
 import socket
 import sys
 import time
+import uuid
 
 TOPOLOGY = {
     "2x2x1": "2,2,1,2",  # 4th dim: 2 TensorCores per chip -> 8 ranks
@@ -21,19 +23,41 @@ TOPOLOGY = {
 }
 
 
-def _resolve_ipv6(host: str, port: int, timeout_s: float = 180.0) -> str:
-    """Wait for JobSet headless DNS to return an IPv6 address (for IPv6-only TPU pods)."""
+def _format_host_port(host: str, port: int) -> str:
+    """Format host:port, bracketing raw IPv6 address literals."""
+    h = host.strip()
+    if ":" in h and not h.startswith("["):
+        return f"[{h}]:{port}"
+    return f"{h}:{port}"
+
+
+def _resolve_host(host: str, port: int, timeout_s: float = 180.0) -> str:
+    """Wait for JobSet/headless DNS resolution (prefers IPv6, falls back to IPv4)."""
     deadline = time.time() + timeout_s
     last_err = None
     while time.time() < deadline:
         try:
-            infos = socket.getaddrinfo(host, port, socket.AF_INET6, socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
             if infos:
+                v6 = [info[4][0] for info in infos if info[0] == socket.AF_INET6]
+                if v6:
+                    return v6[0]
                 return infos[0][4][0]
         except OSError as e:
             last_err = e
         time.sleep(1.0)
-    raise TimeoutError(f"IPv6 DNS resolution failed for {host}:{port} after {timeout_s}s: {last_err}")
+    raise TimeoutError(f"DNS resolution failed for {host}:{port} after {timeout_s}s: {last_err}")
+
+
+def _resolve_topology_str(topo_name: str) -> str:
+    if "TORCH_TPU_TOPOLOGY" in os.environ:
+        return os.environ["TORCH_TPU_TOPOLOGY"]
+    if topo_name not in TOPOLOGY:
+        raise SystemExit(
+            f"unknown LBVA_TOPOLOGY={topo_name!r}; expected one of {sorted(TOPOLOGY)} "
+            f"or set TORCH_TPU_TOPOLOGY explicitly (e.g. '2,2,1,2')"
+        )
+    return TOPOLOGY[topo_name]
 
 
 def _worker(local_rank, node_rank, nproc, nnodes, train_argv):
@@ -72,17 +96,20 @@ def main():
     hosts = [h.strip() for h in hostnames_env.split(",") if h.strip()]
     nnodes = int(os.environ.get("LBVA_NNODES", str(max(len(hosts), 1))))
     os.environ.setdefault("TORCH_TPU_DEVICES_PER_HOST", str(a.nproc))
-    os.environ.setdefault("TORCH_TPU_TOPOLOGY", TOPOLOGY[topo_name])
+    os.environ["TORCH_TPU_TOPOLOGY"] = _resolve_topology_str(topo_name)
+    base_sb_port = int(os.environ.get("TORCH_TPU_BASE_PORT", "29600"))
 
+    store_path = None
     if nnodes == 1:
         node_rank = 0
         os.environ.pop("JOB_COMPLETION_INDEX", None)
-        os.environ["LBVA_FILE_STORE"] = f"/dev/shm/lbva_store_{os.getpid()}"
+        store_path = f"/dev/shm/lbva_store_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        os.environ["LBVA_FILE_STORE"] = store_path
         os.environ["MASTER_ADDR"] = "::1"
         os.environ.setdefault("MASTER_PORT", "29511")
         os.environ.setdefault(
             "TORCH_TPU_SLICEBUILDER_ADDRESSES",
-            ",".join(f"localhost:{29600 + i}" for i in range(a.nproc)),
+            ",".join(_format_host_port("localhost", base_sb_port + i) for i in range(a.nproc)),
         )
     else:
         node_rank = int(
@@ -98,26 +125,56 @@ def main():
             hosts = [f"{job}-w-0-{i}.{job}" for i in range(nnodes)]
             os.environ["TPU_WORKER_HOSTNAMES"] = ",".join(hosts)
         master_port = int(os.environ.get("MASTER_PORT", "29511"))
-        # Wait for all hosts' IPv6 DNS records before starting distributed rendezvous.
-        resolved = [_resolve_ipv6(h, master_port) for h in hosts]
+        # Wait for all hosts' DNS records before starting distributed rendezvous.
+        resolved = [_resolve_host(h, master_port) for h in hosts]
         os.environ.pop("LBVA_FILE_STORE", None)
         os.environ["MASTER_ADDR"] = resolved[0]
         os.environ["MASTER_PORT"] = str(master_port)
         os.environ["NNODES"] = str(nnodes)
         os.environ["NODE_RANK"] = str(node_rank)
-        base_sb_port = int(os.environ.get("TORCH_TPU_BASE_PORT", "29600"))
         os.environ.setdefault(
             "TORCH_TPU_SLICEBUILDER_ADDRESSES",
-            ",".join(f"{h}:{base_sb_port + i}" for h in hosts for i in range(a.nproc)),
+            ",".join(_format_host_port(h, base_sb_port + i) for h in hosts for i in range(a.nproc)),
         )
         print(
-            f"[train_tpu] multi-host topo={topo_name} nnodes={nnodes} node_rank={node_rank} "
-            f"master=[{resolved[0]}]:{master_port} world={nnodes * a.nproc}",
+            f"[train_tpu] multi-host topo={os.environ['TORCH_TPU_TOPOLOGY']} nnodes={nnodes} "
+            f"node_rank={node_rank} master={_format_host_port(resolved[0], master_port)} "
+            f"world={nnodes * a.nproc}",
             flush=True,
         )
 
     import torch.multiprocessing as mp
-    mp.spawn(_worker, args=(node_rank, a.nproc, nnodes, argv), nprocs=a.nproc, join=True)
+    ctx = mp.spawn(_worker, args=(node_rank, a.nproc, nnodes, argv), nprocs=a.nproc, join=False)
+
+    def _forward_signal(signum, _frame):
+        for proc in ctx.processes:
+            if proc.is_alive():
+                try:
+                    os.kill(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        raise SystemExit(128 + signum)
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _forward_signal)
+    prev_sigint = signal.signal(signal.SIGINT, _forward_signal)
+    try:
+        while not ctx.join(timeout=5.0):
+            pass
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+        for proc in ctx.processes:
+            if proc.is_alive():
+                proc.terminate()
+        for proc in ctx.processes:
+            proc.join(timeout=10.0)
+            if proc.is_alive():
+                proc.kill()
+        if store_path:
+            try:
+                os.unlink(store_path)
+            except FileNotFoundError:
+                pass
 
 
 if __name__ == "__main__":

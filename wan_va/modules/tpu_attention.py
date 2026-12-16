@@ -113,18 +113,6 @@ def decode_codes(code):
     return seq, frame, noise
 
 
-def _block_tuples(code, block):
-    """Unique codes per block: int64[num_blocks, U] padded with -1."""
-    nb = code.numel() // block
-    blocks = code.long().view(nb, block)
-    uniq = [torch.unique(b) for b in blocks]
-    u = max(x.numel() for x in uniq)
-    out = torch.full((nb, u), -1, dtype=torch.long)
-    for i, x in enumerate(uniq):
-        out[i, :x.numel()] = x
-    return out
-
-
 def _classify_multi_win(q_code, kv_code, bq, bkv, windows, cross):
     """Exact int8[nq, nkv] block classification (0 empty, 1 partial, 2 full) for one or more windows.
 
@@ -279,14 +267,18 @@ _SPLASH_CAPS_CACHE = {}
 
 
 def splash_caps_for_shape(latent_shape, action_shape, padded_length, patch_size,
-                          bq=SPLASH_BLOCK_Q, bkv=SPLASH_BLOCK_KV):
-    """Cached upper-bound (w_fwd, w_dkv, p_cap) invariant across chunk_size in 1..4, window in 0..64."""
-    key = (tuple(latent_shape), tuple(action_shape), int(padded_length), tuple(patch_size), int(bq), int(bkv))
+                          bq=SPLASH_BLOCK_Q, bkv=SPLASH_BLOCK_KV,
+                          max_chunk=4, max_win=64):
+    """Cached upper-bound (w_fwd, w_dkv, p_cap) invariant across chunk 1..max_chunk, window 0..max_win."""
+    max_chunk = max(4, int(max_chunk))
+    max_win = max(64, int(max_win))
+    key = (tuple(latent_shape), tuple(action_shape), int(padded_length), tuple(patch_size),
+           int(bq), int(bkv), max_chunk, max_win)
     if key in _SPLASH_CAPS_CACHE:
         return _SPLASH_CAPS_CACHE[key]
     max_wf, max_wd, max_p = 1, 1, 1
-    wins = (4, 8, 12, 16, 20, 24, 32, 48, 64)
-    for ch in (1, 2, 3, 4):
+    wins = tuple(range(0, max_win + 1))
+    for ch in range(1, max_chunk + 1):
         seq, frame, noise, _ = build_mask_ids(latent_shape, action_shape, padded_length, ch, patch_size)
         code = encode_codes(seq, frame, noise)
         pad_blks = _pad_diagonal_blocks(code, bq, bkv) if padded_length > 0 else ()
@@ -295,7 +287,7 @@ def splash_caps_for_shape(latent_shape, action_shape, padded_length, patch_size,
             for qb, kvb in pad_blks:
                 if int(kind[qb, kvb]) == 0:
                     kind[qb, kvb] = 1
-            if win == 64:
+            if win == max_win:
                 max_wf = max(max_wf, int((kind > 0).sum(1).max().item()))
                 max_wd = max(max_wd, int((kind > 0).sum(0).max().item()))
             max_p = max(max_p, int((kind == 1).sum().item()))
@@ -325,9 +317,9 @@ def build_splash_mask_arrays(q_code, window_size, bq=SPLASH_BLOCK_Q, bkv=SPLASH_
     # Ensure every padding block has a diagonal partial entry so Splash softmax never divides by 0;
     # padding outputs and grads are masked to exact 0.0 outside the kernel.
     if (q_code == 0).any():
-        for b in range(nq):
-            if (q_code[b * bq:(b + 1) * bq] == 0).any() and int(kind[b, b]) == 0:
-                kind[b, b] = 1
+        for qb, kvb in _pad_diagonal_blocks(q_code, bq, bkv):
+            if int(kind[qb, kvb]) == 0:
+                kind[qb, kvb] = 1
 
     kind_np = kind.numpy()
     p_coords = torch.nonzero(kind == 1, as_tuple=False)
@@ -428,14 +420,18 @@ def _pad_diagonal_blocks(code, bq, bkv):
 
 
 def tokamax_caps_for_shape(latent_shape, action_shape, padded_length, patch_size,
-                           bq=SPLASH_BLOCK_Q, bkv=SPLASH_BLOCK_KV):
-    """Cached upper-bound (a_cap, p_cap) for Tokamax 1D dynamic grid across chunk 1..4, window 0..64."""
-    key = (tuple(latent_shape), tuple(action_shape), int(padded_length), tuple(patch_size), int(bq), int(bkv))
+                           bq=SPLASH_BLOCK_Q, bkv=SPLASH_BLOCK_KV,
+                           max_chunk=4, max_win=64):
+    """Cached upper-bound (a_cap, p_cap) for Tokamax 1D dynamic grid across chunk 1..max_chunk, window 0..max_win."""
+    max_chunk = max(4, int(max_chunk))
+    max_win = max(64, int(max_win))
+    key = (tuple(latent_shape), tuple(action_shape), int(padded_length), tuple(patch_size),
+           int(bq), int(bkv), max_chunk, max_win)
     if key in _TOKAMAX_CAPS_CACHE:
         return _TOKAMAX_CAPS_CACHE[key]
     max_a, max_p = 1, 1
-    wins = (4, 8, 12, 16, 20, 24, 32, 48, 64)
-    for ch in (1, 2, 3, 4):
+    wins = tuple(range(0, max_win + 1))
+    for ch in range(1, max_chunk + 1):
         seq, frame, noise, _ = build_mask_ids(latent_shape, action_shape, padded_length, ch, patch_size)
         code = encode_codes(seq, frame, noise)
         pad_blks = _pad_diagonal_blocks(code, bq, bkv) if padded_length > 0 else ()

@@ -61,6 +61,15 @@ def is_fp8(dtype):
     return "float8" in str(dtype)
 
 
+def _is_tpu_device():
+    try:
+        from distributed.device import device_type
+        return device_type() == "tpu"
+    except ImportError:
+        acc = torch.accelerator.current_accelerator()
+        return acc is not None and acc.type == "tpu"
+
+
 def compile_stats():
     """(recompiles, graph_breaks) from torch._dynamo bookkeeping, or (None, None)."""
     try:
@@ -68,7 +77,7 @@ def compile_stats():
     except ImportError:
         return None, None
     graph_breaks = int(sum(counters["graph_break"].values()))
-    if torch.accelerator.current_accelerator() is not None and torch.accelerator.current_accelerator().type == "tpu":
+    if _is_tpu_device():
         seen = set()
         for m in get_compilation_metrics():
             cid = str(m.compile_id or "")
@@ -78,7 +87,7 @@ def compile_stats():
                 if attempt.isdigit() and int(attempt) > 0:
                     seen.add(cid)
         return len(seen), graph_breaks
-    elif torch.accelerator.current_accelerator() is None or torch.accelerator.current_accelerator().type != "tpu":
+    else:
         recompiles = 0
         for m in get_compilation_metrics():
             cid = str(m.compile_id or "")

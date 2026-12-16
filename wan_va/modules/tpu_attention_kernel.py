@@ -79,13 +79,17 @@ def _fwd_kernel(sched_ref, win_ref, q_ref, k_ref, v_ref, qc_ref, kc_ref, o_ref, 
         k = k_ref[...]
         v = v_ref[...]
         s = _dot(q, k, NT, precise) * scale
+        mask = None
         if masked:
             qc = jnp.tile(qc_ref[...], (1, bkv // NUM_LANES))
             kc = jnp.broadcast_to(kc_ref[:1, :], (bq, bkv))
-            s = jnp.where(_predicate(qc, kc, win_ref[0], cross), s, MASK_VALUE)
+            mask = _predicate(qc, kc, win_ref[0], cross)
+            s = jnp.where(mask, s, MASK_VALUE)
         m_prev = m_sc[...]
         m_next = jnp.maximum(m_prev, s.max(axis=-1, keepdims=True))
         p = jnp.exp(s - jnp.tile(m_next, (1, bkv // NUM_LANES)))
+        if mask is not None:
+            p = jnp.where(mask, p, 0.0)
         alpha = jnp.exp(m_prev - m_next)
         l_sc[...] = alpha * l_sc[...] + p.sum(axis=-1, keepdims=True)
         m_sc[...] = m_next
@@ -121,13 +125,17 @@ def _dq_kernel(sched_ref, win_ref, q_ref, k_ref, v_ref, qc_ref, kc_ref, lse_ref,
         v = v_ref[...]
         do = do_ref[...]
         s = _dot(q, k, NT, precise) * scale
+        mask = None
         if masked:
             qc = jnp.tile(qc_ref[...], (1, bkv // NUM_LANES))
             kc = jnp.broadcast_to(kc_ref[:1, :], (bq, bkv))
-            s = jnp.where(_predicate(qc, kc, win_ref[0], cross), s, MASK_VALUE)
+            mask = _predicate(qc, kc, win_ref[0], cross)
+            s = jnp.where(mask, s, MASK_VALUE)
         lse = jnp.tile(lse_ref[...], (1, bkv // NUM_LANES))
         di = jnp.tile(di_ref[...], (1, bkv // NUM_LANES))
         p = jnp.exp(s - lse)
+        if mask is not None:
+            p = jnp.where(mask, p, 0.0)
         dp = _dot(do, v, NT, precise)
         ds = p * (dp - di)
         dq_sc[...] += _dot(ds, k, NN, precise)
@@ -157,13 +165,17 @@ def _dkv_kernel(sched_ref, win_ref, q_ref, k_ref, v_ref, qc_ref, kc_ref, lse_ref
         v = v_ref[...]
         do = do_ref[...]
         st = _dot(k, q, NT, precise) * scale  # [bkv, bq]
+        mask = None
         if masked:
             kc = jnp.tile(kc_ref[...], (1, bq // NUM_LANES))
             qc = jnp.broadcast_to(qc_ref[:1, :], (bkv, bq))
-            st = jnp.where(_predicate(qc, kc, win_ref[0], cross), st, MASK_VALUE)
+            mask = _predicate(qc, kc, win_ref[0], cross)
+            st = jnp.where(mask, st, MASK_VALUE)
         lse = jnp.broadcast_to(lse_ref[:1, :], (bkv, bq))
         di = jnp.broadcast_to(di_ref[:1, :], (bkv, bq))
         pt = jnp.exp(st - lse)
+        if mask is not None:
+            pt = jnp.where(mask, pt, 0.0)
         dv_sc[...] += _dot(pt, do, NN, precise)
         dpt = _dot(v, do, NT, precise)
         dst = pt * (dpt - di)

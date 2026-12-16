@@ -16,8 +16,8 @@ def device_type():
 
 
 def _local_index(local_rank):
-    # torch_tpu in distributed mode exposes only the rank's own TensorCore, at index 0.
-    if device_type() == "tpu" and int(os.environ.get("WORLD_SIZE", "1")) > 1:
+    # torch_tpu exposes only the process's assigned TensorCore at index 0.
+    if device_type() == "tpu":
         return 0
     return local_rank
 

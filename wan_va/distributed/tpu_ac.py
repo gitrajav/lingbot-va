@@ -1,9 +1,9 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 """Adaptive per-sequence-length activation checkpointing wrapper for TPU blocks.
 
-Compiled per block with torch.compile(backend='tpu', fullgraph=True). Depending on the
+Compiled per block with torch.compile(backend='tpu', fullgraph=True, dynamic=False). Depending on the
 bucket sequence length L:
-  - L <= LBVA_TPU_NO_AC_MAX_LEN: skip outer AC on all 30 blocks (0 recompute).
+  - LBVA_TPU_DENSE_F32_MAX_LEN < L <= LBVA_TPU_NO_AC_MAX_LEN: skip outer AC on all 30 blocks (0 recompute).
   - LBVA_TPU_SAVE_SPLASH_MIN_LEN <= L <= LBVA_TPU_SAVE_SPLASH_MAX_LEN: SaveSplash AC.
     Runs SplashAttention forward ONCE (under no_grad), saves only (out, lse) (~0.35 GiB/layer
     at L=60,928 = ~10.6 GiB for all 30 blocks), and in backward recomputes only the cheap
@@ -51,15 +51,31 @@ class TpuAdaptiveAcBlock(nn.Module):
         # Keep raw block as the sole registered child so state_dict() has zero duplicate keys.
         self._block = block
         pkg = block.__class__.__module__.rsplit(".", 1)[0]
-        self.__dict__["_tpu_adaln"] = importlib.import_module(f"{pkg}.tpu_adaln")
+        try:
+            adaln_mod = importlib.import_module(f"{pkg}.tpu_adaln")
+        except ModuleNotFoundError:
+            parent_pkg = __name__.rsplit(".", 2)[0] if __name__.count(".") >= 2 else ""
+            adaln_mod = importlib.import_module(
+                f"{parent_pkg}.modules.tpu_adaln" if parent_pkg else "modules.tpu_adaln"
+            )
+        self.__dict__["_tpu_adaln"] = adaln_mod
         if compile_block:
-            self.__dict__["_c_std"] = torch.compile(self._run_std, backend="tpu", fullgraph=True)
-            self.__dict__["_c_fwd"] = torch.compile(self._run_fwd_save, backend="tpu", fullgraph=True)
-            self.__dict__["_c_rec"] = torch.compile(self._run_recomp, backend="tpu", fullgraph=True)
+            self.__dict__["_c_std"] = torch.compile(self._run_std, backend="tpu", fullgraph=True, dynamic=False)
+            self.__dict__["_c_fwd"] = torch.compile(self._run_fwd_save, backend="tpu", fullgraph=True, dynamic=False)
+            self.__dict__["_c_rec"] = torch.compile(self._run_recomp, backend="tpu", fullgraph=True, dynamic=False)
         else:
             self.__dict__["_c_std"] = self._run_std
             self.__dict__["_c_fwd"] = self._run_fwd_save
             self.__dict__["_c_rec"] = self._run_recomp
+
+    def __getattr__(self, name: str):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            block = self._modules.get("_block")
+            if block is not None and hasattr(block, name):
+                return getattr(block, name)
+            raise
 
     def _run_std(self, hidden_states, encoder_hidden_states, temb, rotary_emb, update_cache, cache_name):
         return self._block(
@@ -93,7 +109,23 @@ class TpuAdaptiveAcBlock(nn.Module):
 
         ss_min = int(os.environ.get("LBVA_TPU_SAVE_SPLASH_MIN_LEN", "16384"))
         ss_max = int(os.environ.get("LBVA_TPU_SAVE_SPLASH_MAX_LEN", "106496"))
-        if ss_max > 0 and ss_min <= L <= ss_max and isinstance(cache_name, tuple) and hidden_states.dtype == torch.bfloat16:
+        use_splash = os.environ.get("LBVA_TPU_USE_SPLASH", "1") == "1"
+        has_grad_input = (
+            hidden_states.requires_grad
+            or encoder_hidden_states.requires_grad
+            or temb.requires_grad
+        )
+        attn_drop_p = getattr(getattr(self._block, "attn1", None), "to_out", None)
+        attn_drop_p = getattr(attn_drop_p[1], "p", 0.0) if attn_drop_p is not None and len(attn_drop_p) > 1 else 0.0
+        if (
+            use_splash
+            and ss_max > 0
+            and max(ss_min, dense_max + 1) <= L <= ss_max
+            and isinstance(cache_name, tuple)
+            and hidden_states.dtype == torch.bfloat16
+            and has_grad_input
+            and attn_drop_p == 0.0
+        ):
             attn_cls = type(self._block.attn1.attn_op)
             sm = getattr(attn_cls, "self_mask", None)
             if sm is not None and getattr(sm, "splash", None) is not None:

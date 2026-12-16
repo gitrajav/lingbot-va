@@ -141,9 +141,7 @@ class StreamSampler(torch.utils.data.Sampler):
 
     def __iter__(self):
         step = self.start_step
-        while True:
-            if step not in self.steps:
-                raise IndexError(f"stream has no entry for step {step}")
+        while step in self.steps:
             row_ids = self.steps[step]["row_ids"]
             for m in range(self.grad_accum):
                 for i in range(self.batch_size):
@@ -152,7 +150,13 @@ class StreamSampler(torch.utils.data.Sampler):
             step += 1
 
     def __len__(self):
-        return 2**62
+        # Count contiguous steps available starting from start_step.
+        n = 0
+        s = self.start_step
+        while s in self.steps:
+            n += 1
+            s += 1
+        return n * self.grad_accum * self.batch_size
 
 
 if __name__ == "__main__":

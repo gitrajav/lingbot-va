@@ -4,7 +4,7 @@ import gc
 import torch
 from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
 
-from .device import empty_cache
+from .device import device_type, empty_cache
 
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper as ptd_checkpoint_wrapper,
@@ -12,12 +12,17 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 
 def apply_ac(model):
     """Apply activation checkpointing to the model."""
+    is_tpu = device_type() == "tpu"
     for layer_id, transformer_block in enumerate(model.blocks):
-        if torch.accelerator.current_accelerator() is not None and torch.accelerator.current_accelerator().type == "tpu":
+        if is_tpu:
             import os
             if layer_id == 0:
                 torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, 32)
                 torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 32)
+                if hasattr(torch._dynamo.config, "accumulated_recompile_limit"):
+                    torch._dynamo.config.accumulated_recompile_limit = max(
+                        torch._dynamo.config.accumulated_recompile_limit, 1024
+                    )
             compile_mode = os.environ.get("LBVA_TPU_COMPILE", "inside_ac")
             ac_mode = os.environ.get("LBVA_TPU_AC_MODE", "adaptive")
             if ac_mode == "adaptive":
@@ -27,11 +32,15 @@ def apply_ac(model):
                 )
             else:
                 if compile_mode == "inside_ac":
-                    transformer_block = torch.compile(transformer_block, backend="tpu", fullgraph=True)
+                    transformer_block = torch.compile(
+                        transformer_block, backend="tpu", fullgraph=True, dynamic=False
+                    )
                 transformer_block = ptd_checkpoint_wrapper(transformer_block, preserve_rng_state=False)
                 if compile_mode == "outside_ac":
-                    transformer_block = torch.compile(transformer_block, backend="tpu", fullgraph=True)
-        elif torch.accelerator.current_accelerator() is None or torch.accelerator.current_accelerator().type != "tpu":
+                    transformer_block = torch.compile(
+                        transformer_block, backend="tpu", fullgraph=True, dynamic=False
+                    )
+        else:
             transformer_block = ptd_checkpoint_wrapper(transformer_block, preserve_rng_state=False)
         model.blocks[layer_id] = transformer_block
 
@@ -46,18 +55,25 @@ def shard_model(model,
     )
     fsdp_config = {"mp_policy": mp_policy, "reshard_after_forward": True}
 
-    if torch.accelerator.current_accelerator() is not None and torch.accelerator.current_accelerator().type == "tpu":
+    if device_type() == "tpu":
         import os
         fsdp_gran = os.environ.get("LBVA_TPU_FSDP", "30")
         reshard_env = os.environ.get("LBVA_TPU_RESHARD_AFTER_FWD", "auto")
         tpu_fsdp_cfg = {"mp_policy": mp_policy, "reshard_after_forward": (reshard_env != "0")}
         for block in model.blocks:
             if fsdp_gran == "120":
-                fully_shard(block.attn1, **tpu_fsdp_cfg)
-                fully_shard(block.attn2, **tpu_fsdp_cfg)
-                fully_shard(block.ffn, **tpu_fsdp_cfg)
+                if os.environ.get("LBVA_TPU_COMPILE", "inside_ac") != "off":
+                    raise ValueError(
+                        "LBVA_TPU_FSDP=120 shards submodules inside compiled blocks and requires "
+                        "LBVA_TPU_COMPILE=off (use LBVA_TPU_FSDP=30 with torch.compile)."
+                    )
+                inner = getattr(block, "_block", block)
+                fully_shard(inner.attn1, **tpu_fsdp_cfg)
+                fully_shard(inner.attn2, **tpu_fsdp_cfg)
+                fully_shard(inner.ffn, **tpu_fsdp_cfg)
             fully_shard(block, **tpu_fsdp_cfg)
-        fully_shard(model, **tpu_fsdp_cfg)
+        # Omit explicit reshard_after_forward on root so FSDP2 applies its standard root policy.
+        fully_shard(model, mp_policy=mp_policy)
         if os.environ.get("LBVA_TPU_FSDP_PREFETCH", "0") == "1":
             n_pf = int(os.environ.get("LBVA_TPU_FSDP_PREFETCH_N", "1"))
             blocks = list(model.blocks)
@@ -66,7 +82,7 @@ def shard_model(model,
             for i in range(len(blocks) - 1, 0, -1):
                 blocks[i].set_modules_to_backward_prefetch(blocks[max(0, i - n_pf):i][::-1])
         return model
-    elif torch.accelerator.current_accelerator() is None or torch.accelerator.current_accelerator().type != "tpu":
+    else:
         for block in model.blocks:
             fully_shard(block.attn1, **fsdp_config)
             fully_shard(block.attn2, **fsdp_config)

@@ -124,7 +124,7 @@ def transformer_block_forward(block, hidden_states, encoder_hidden_states, temb_
     ).type_as(hidden_states)
 
     # 2. Cross-attention
-    use_tail_ckpt = hidden_states.shape[1] > _tail_ckpt_min_len()
+    use_tail_ckpt = torch.is_grad_enabled() and hidden_states.shape[1] > _tail_ckpt_min_len()
     if use_tail_ckpt:
         norm_hidden_states = checkpoint(
             lambda h: block.norm2(h.float()).type_as(h), hidden_states, use_reentrant=False

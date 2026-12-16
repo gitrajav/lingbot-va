@@ -279,10 +279,11 @@ class WanRotaryPosEmbed(nn.Module):
             0, self.w_dim, 2)[:(self.w_dim // 2)].double() / self.w_dim))
         return f_freqs_base, h_freqs_base, w_freqs_base
 
-    def forward(self, grid_ids):
-        if torch.device(grid_ids.device).type == 'tpu':
+    def forward(self, grid_ids, target_device=None):
+        dst = torch.device(target_device) if target_device is not None else torch.device(grid_ids.device)
+        if dst.type == 'tpu':
             from .tpu_rope import forward_real_rope
-            return forward_real_rope(self, grid_ids)
+            return forward_real_rope(self, grid_ids, target_device=dst)
         with torch.no_grad():
             f_freqs = grid_ids[:, 0, :].unsqueeze(-1) * self.f_freqs_base.to(grid_ids.device)
             h_freqs = grid_ids[:, 1, :].unsqueeze(-1) * self.h_freqs_base.to(grid_ids.device)
@@ -445,7 +446,7 @@ class WanAttention(torch.nn.Module):
         if rotary_emb is not None:
 
             def apply_rotary_emb(x, freqs):
-                if freqs.device.type == 'tpu':
+                if not freqs.is_complex():
                     from .tpu_rope import apply_rotary_emb_real
                     return apply_rotary_emb_real(x, freqs)
                 x_out = torch.view_as_complex(
@@ -750,7 +751,10 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         action_grid_id = action_dict['grid_id'].permute(1, 0, 2).flatten(1)[None]
         full_grid_id = torch.cat([latent_grid_id] * 2 + [action_grid_id] * 2, dim=2)
 
-        rotary_emb = self.rope(full_grid_id)[:, :, None] 
+        if self.blocks[0].attn_mode == 'tpu_df':
+            rotary_emb = self.rope(full_grid_id, target_device=hidden_states.device)[:, :, None]
+        else:
+            rotary_emb = self.rope(full_grid_id)[:, :, None]
 
         latent_time_steps = torch.cat(
             [latent_dict['timesteps'].flatten(0, 1), latent_dict['cond_timesteps'].flatten(0, 1)]
@@ -833,8 +837,18 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
 
         if self.blocks[0].attn_mode == 'tpu_df':
             import os
+            import torch.distributed as dist
             if os.environ.get("LBVA_TPU_RESHARD_AFTER_FWD", "auto") == "auto":
-                reshard_this_step = hidden_states.shape[1] > 65536
+                if not torch.is_grad_enabled():
+                    reshard_this_step = True
+                else:
+                    reshard_this_step = hidden_states.shape[1] > 65536
+                    if dist.is_initialized():
+                        # Synchronize reshard decision across ranks (int32 MAX) so heterogeneous
+                        # multi-bucket steps cannot leave one rank unsharded while another waits.
+                        flag = torch.tensor(int(reshard_this_step), dtype=torch.int32, device=hidden_states.device)
+                        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+                        reshard_this_step = bool(flag.item())
                 for blk in self.blocks:
                     if hasattr(blk, "set_reshard_after_forward"):
                         blk.set_reshard_after_forward(reshard_this_step)
@@ -906,6 +920,11 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         """
         if train_mode:
             return self.forward_train(input_dict)
+        if self.blocks[0].attn_mode == 'tpu_df':
+            raise NotImplementedError(
+                "attn_mode='tpu_df' only supports forward_train (train_mode=True); "
+                "for KV-cache inference, load the exported checkpoint with attn_mode='torch' or 'flex'."
+            )
         if action_mode:  # action input emb
             latent_hidden_states = rearrange(input_dict['noisy_latents'],
                                              'b c f h w -> b (f h w) c')

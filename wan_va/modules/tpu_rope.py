@@ -3,20 +3,22 @@
 import torch
 
 
-def forward_real_rope(rope, grid_ids):
+def forward_real_rope(rope, grid_ids, target_device=None):
     """Compute cat([cos, sin], -1) in float32, shape [B, L, head_dim].
 
     Angles and cos/sin are computed on the host from the same float64 product rounded to
     float32 as upstream torch.polar. Zero padding yields cos = sin = 0, matching complex pad.
+    Pass CPU `grid_ids` with `target_device` to avoid an unnecessary device-to-host sync.
     """
+    dst = target_device if target_device is not None else grid_ids.device
     with torch.no_grad():
-        g = grid_ids.detach().to("cpu")
+        g = grid_ids.detach() if grid_ids.device.type == "cpu" else grid_ids.detach().to("cpu")
         freqs = torch.cat([
             g[:, 0, :].unsqueeze(-1) * rope.f_freqs_base,
             g[:, 1, :].unsqueeze(-1) * rope.h_freqs_base,
             g[:, 2, :].unsqueeze(-1) * rope.w_freqs_base,
         ], dim=-1).float()
-        return torch.cat([torch.cos(freqs), torch.sin(freqs)], dim=-1).to(grid_ids.device)
+        return torch.cat([torch.cos(freqs), torch.sin(freqs)], dim=-1).to(dst)
 
 
 def apply_rotary_emb_real(x, cos_sin):

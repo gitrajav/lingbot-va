@@ -74,7 +74,11 @@ class PackDataset(torch.utils.data.Dataset):
         shas = row.get("sha256") or [None] * len(row["files"])
         if isinstance(shas, str):
             shas = [shas]
-        clips = [self._load_clip(rel, sha) for rel, sha in zip(row["files"], shas)]
+        if len(shas) != len(row["files"]):
+            raise ValueError(
+                f"row {row.get('row_id')!r} has {len(row['files'])} files but {len(shas)} sha256 entries"
+            )
+        clips = [self._load_clip(rel, sha) for rel, sha in zip(row["files"], shas, strict=True)]
         out = {k: torch.stack([c[k] for c in clips]) for k in PACK_KEYS}
         # Index into self.rows (row ids may be strings); one entry per clip.
         out["index"] = torch.full((len(clips),), idx, dtype=torch.int64)

@@ -26,30 +26,32 @@ def _configure_model(model, shard_fn, param_dtype, device, eval_mode=True):
 def init_distributed(world_size, local_rank, rank):
     # if world_size > 1:
     set_device(local_rank)
-    if "tpu" in dist_backend().split("_"):
+    backend = dist_backend()
+    if "tpu" in backend:
         import os
         store_path = os.environ.get("LBVA_FILE_STORE")
         if store_path:
             # Single-host FileStore rendezvous (IPv6-only TPU pods; default libuv TCPStore binds IPv4).
-            dist.init_process_group(backend=dist_backend(),
+            dist.init_process_group(backend=backend,
                                     store=dist.FileStore(store_path, world_size),
                                     rank=rank,
                                     world_size=world_size)
             return
         # Multi-host IPv6-only TPU pods: POSIX TCPStore (use_libuv=False) binds AF_INET6 cleanly.
+        host_name = os.environ.get("MASTER_ADDR", "::1").strip("[]")
         store = dist.TCPStore(
-            host_name=os.environ["MASTER_ADDR"],
+            host_name=host_name,
             port=int(os.environ.get("MASTER_PORT", "29511")),
             world_size=world_size,
             is_master=(rank == 0),
             use_libuv=False,
         )
-        dist.init_process_group(backend=dist_backend(),
+        dist.init_process_group(backend=backend,
                                 store=store,
                                 rank=rank,
                                 world_size=world_size)
         return
-    dist.init_process_group(backend=dist_backend(),
+    dist.init_process_group(backend=backend,
                             init_method="env://",
                             rank=rank,
                             world_size=world_size)
