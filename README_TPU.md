@@ -4,8 +4,8 @@ This branch (`torchtpu-v7x`, based on `Robbyant/lingbot-va@7c6ffa9`) adds native
 
 ## Key Components Added
 
-*   **Diffusion-Forcing Attention (`wan_va/modules/tpu_attention*.py`):**
-    *   `L > 4,096`: JAX TPU Splash Attention (`_splash_attention_forward`, `bwd_dq`, `bwd_dkv`) bridged via `torch.tpu.pallas.jax_op` with on-TPU `jax.vmap` partial-block mask materialization (<1 ms) and fixed per-shape `MaskInfo` caps (1 static compile key across randomized `chunk_size` / `window_size`).
+*   **Diffusion-Forcing Attention (`wan_va/modules/tpu_attention*.py`, `wan_va/modules/tokamax_splash_attention/`):**
+    *   `L > 4,096`: **Tokamax Splash Attention** (vendored Apache-2.0 Pallas TPU kernel using a 1D dynamic active-block grid and fused single-pass `dq/dk/dv` backward with a 3-slot `dq_reduction_steps=3` ring buffer, selectable via `LBVA_TPU_SPLASH_BACKEND=tokamax|jax_splash`, default `tokamax`) bridged via `torch.tpu.pallas.jax_op` with on-TPU `jax.vmap` partial-block mask materialization (<1 ms) and fixed per-shape `MaskInfo` caps (1 static compile key across randomized `chunk_size` / `window_size`). Falls back cleanly to standard JAX Splash Attention when `LBVA_TPU_SPLASH_BACKEND=jax_splash`.
     *   `L <= 4,096`: On-device FP32 upcast dense Diffusion-Forcing attention (prevents 7-bit BF16 MXU truncation on pretrained Wan2.2 frame-0 attention-sink tokens).
     *   Cross-attention (`L_kv = 512`) and FP32 I/O: Custom `Precision.HIGHEST` Pallas block-sparse kernel.
     *   Exact `0.0` padded-token output and gradient isolation (`seq_id == -1`).
@@ -13,7 +13,7 @@ This branch (`torchtpu-v7x`, based on `Robbyant/lingbot-va@7c6ffa9`) adds native
 *   **Compact Per-Frame AdaLN & Tail Checkpointing (`wan_va/modules/tpu_adaln.py`):** Computes `condition_embedder` per frame (`[1, 2*B*F]`) and broadcasts over `[1, N_f, S, C]` views, plus inner selective checkpointing of `norm2` and 4-way chunked `norm3+FFN` for `L > 110,000`, fitting sequences up to `159,744` tokens resident in `94.74 GiB/TC` HBM.
 *   **Adaptive Activation Checkpointing & FSDP2 (`wan_va/distributed/{fsdp.py,tpu_ac.py}`):**
     *   Per-block `torch.compile(backend="tpu", fullgraph=True)` (`LBVA_TPU_COMPILE=inside_ac`).
-    *   `LBVA_TPU_AC_MODE=adaptive`: `no_ac` (`L <= 8,448`), **SaveSplash** selective AC saving only attention `(out, lse)` (`16,384 <= L <= 65,536`), full outer AC otherwise.
+    *   `LBVA_TPU_AC_MODE=adaptive`: `no_ac` (`L <= 8,448`), **SaveSplash** selective AC saving only attention `(out, lse)` (`16,384 <= L <= 106,496`), full outer AC otherwise (fits `159,744` tokens at ~`94.17 GiB/TC`).
     *   `LBVA_TPU_RESHARD_AFTER_FWD=auto`: FSDP2 ZeRO-2 (`reshard_after_forward=False`) for `L <= 65,536`, ZeRO-3 above.
     *   `AdamW(fused=False, foreach=True)` with exact FP32 master weights, FP32 gradient reduction, and FP32 optimizer moments.
 *   **Async Checkpointing & Unmodified GPU Reload (`wan_va/distributed/tpu_checkpoint.py`):**
@@ -36,5 +36,6 @@ This branch (`torchtpu-v7x`, based on `Robbyant/lingbot-va@7c6ffa9`) adds native
 *   **Unit Tests:**
     ```bash
     python tests/test_tpu_attention_mask.py
+    python tests/test_tokamax_mask.py
     python tests/rope_real_check.py
     ```

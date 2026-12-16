@@ -3,9 +3,12 @@
 
 Registers forward and backward Pallas kernels as torch custom ops through
 torch.tpu.pallas.jax_op and wraps them in autograd.Functions.
-  - BF16 self-attention uses JAX TPU Splash Attention with dynamic MaskInfo whose partial block
-    masks are materialized on TPU in <1 ms (2x-3x faster than custom Pallas, 0 recompiles across
-    all chunk_size / window_size combinations).
+  - BF16 self-attention (L > 4096) defaults to vendored Tokamax Splash Attention
+    (LBVA_TPU_SPLASH_BACKEND=tokamax|jax_splash) with 1D dynamic active-block MaskInfo,
+    single-pass fused backward (dq_reduction_steps=3, use_base2_exp=True), and on-TPU
+    partial block mask materialization (0 recompiles across all chunk/window pairs).
+    JAX Splash Attention remains intact as a selectable fallback.
+  - Short self-attention (L <= 4096) uses exact on-device FP32 dense DF attention.
   - Float32 I/O and cross-attention use the HIGHEST-precision custom Pallas kernel.
 DeviceMask buffers are cached and updated in-place per static shape key so torch.compile sees
 stable object identities and tensor shapes with 0 recompiles across steps.
@@ -60,6 +63,69 @@ def _splash_bwd_op(q: jax.Array, k: jax.Array, v: jax.Array, out: jax.Array, lse
     return tk.splash_self_bwd(q, k, v, out, lse, do, q_codes,
                               fwd_dn, fwd_bm, fwd_mn, dkv_dn, dkv_bm, dkv_mn,
                               partial_blocks, partial_blocks_t, bq=bq, bkv=bkv, scale=scale)
+
+
+@_jax_op("lbva::df_tokamax_masks")
+def _tokamax_masks_op(q_codes: jax.Array, p_qi: jax.Array, p_kvi: jax.Array, window: jax.Array,
+                      bq: int, bkv: int) -> tuple[jax.Array, jax.Array]:
+    return tk.build_tokamax_partial_masks(q_codes, p_qi, p_kvi, window, bq=bq, bkv=bkv)
+
+
+@_jax_op("lbva::df_tokamax_fwd")
+def _tokamax_fwd_op(q: jax.Array, k: jax.Array, v: jax.Array, q_codes: jax.Array,
+                    fwd_rows: jax.Array, fwd_cols: jax.Array, fwd_bm: jax.Array, fwd_mn: jax.Array,
+                    fwd_num_active: jax.Array, partial_blocks: jax.Array,
+                    bq: int, bkv: int, bkv_compute: int, scale: float,
+                    use_base2_exp: bool, use_exp_sched: bool) -> tuple[jax.Array, jax.Array]:
+    return tk.tokamax_self_fwd(
+        q, k, v, q_codes,
+        fwd_rows, fwd_cols, fwd_bm, fwd_mn, fwd_num_active, partial_blocks,
+        bq=bq, bkv=bkv, bkv_compute=bkv_compute, scale=scale,
+        use_base2_exp=use_base2_exp, use_exp_sched=use_exp_sched,
+    )
+
+
+@_jax_op("lbva::df_tokamax_bwd")
+def _tokamax_bwd_op(q: jax.Array, k: jax.Array, v: jax.Array, out: jax.Array, lse: jax.Array, do: jax.Array,
+                    q_codes: jax.Array,
+                    dkv_rows: jax.Array, dkv_cols: jax.Array, dkv_bm: jax.Array, dkv_mn: jax.Array,
+                    dkv_num_active: jax.Array, partial_blocks_t: jax.Array,
+                    bq: int, bkv: int, bkv_dkv_compute: int, scale: float,
+                    use_base2_exp: bool, dq_reduction_steps: int, fp32_grads: bool) -> tuple[jax.Array, jax.Array, jax.Array]:
+    return tk.tokamax_self_bwd(
+        q, k, v, out, lse, do, q_codes,
+        dkv_rows, dkv_cols, dkv_bm, dkv_mn, dkv_num_active, partial_blocks_t,
+        bq=bq, bkv=bkv, bkv_dkv_compute=bkv_dkv_compute, scale=scale,
+        use_base2_exp=use_base2_exp, dq_reduction_steps=dq_reduction_steps, fp32_grads=fp32_grads,
+    )
+
+
+def _splash_backend_for_len(seq_len: int) -> str:
+    backend = os.environ.get("LBVA_TPU_SPLASH_BACKEND", "tokamax").strip().lower()
+    if backend not in ("tokamax", "jax_splash"):
+        raise ValueError(f"Unsupported LBVA_TPU_SPLASH_BACKEND={backend!r}; expected 'tokamax' or 'jax_splash'")
+    max_len = int(os.environ.get("LBVA_TPU_TOKAMAX_MAX_LEN", "0"))
+    if backend == "tokamax" and max_len > 0 and seq_len > max_len:
+        return "jax_splash"
+    return backend
+
+
+def _tokamax_cfg_for_len(seq_len: int):
+    want_bq = int(os.environ.get("LBVA_TPU_TOKAMAX_BQ", str(ta.SPLASH_BLOCK_Q)))
+    want_bkv = int(os.environ.get("LBVA_TPU_TOKAMAX_BKV", str(ta.SPLASH_BLOCK_KV)))
+    bq = want_bq if (want_bq > 0 and seq_len % want_bq == 0) else ta.SPLASH_BLOCK_Q
+    bkv = want_bkv if (want_bkv > 0 and seq_len % want_bkv == 0) else ta.SPLASH_BLOCK_KV
+    bkvc = int(os.environ.get("LBVA_TPU_TOKAMAX_BKVC", str(bkv)))
+    bkv_dkvc = int(os.environ.get("LBVA_TPU_TOKAMAX_BKV_DKVC", str(bkv)))
+    if bkvc <= 0 or bkv % bkvc != 0 or bkvc % 128 != 0:
+        bkvc = bkv
+    if bkv_dkvc <= 0 or bkv % bkv_dkvc != 0 or bkv_dkvc % 128 != 0:
+        bkv_dkvc = bkv
+    use_base2 = os.environ.get("LBVA_TPU_TOKAMAX_BASE2_EXP", "1") == "1"
+    use_exp_sched = os.environ.get("LBVA_TPU_TOKAMAX_EXP_SCHED", "0") == "1"
+    dq_steps = int(os.environ.get("LBVA_TPU_TOKAMAX_DQ_STEPS", "3"))
+    fp32_grads = os.environ.get("LBVA_TPU_TOKAMAX_FP32_GRADS", "0") == "1"
+    return bq, bkv, bkvc, bkv_dkvc, use_base2, use_exp_sched, dq_steps, fp32_grads
 
 
 class _DfAttn(torch.autograd.Function):
@@ -131,11 +197,68 @@ class _DfSplashAttnReuse(torch.autograd.Function):
         return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
+class _DfTokamaxAttn(torch.autograd.Function):
+    """Tokamax Splash Attention (1D dynamic grid + fused single-pass backward)."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, q_codes, fwd_rows, fwd_cols, fwd_bm, fwd_mn, fwd_na,
+                dkv_rows, dkv_cols, dkv_bm, dkv_mn, dkv_na, p_blocks, p_blocks_t,
+                bq, bkv, bkvc, bkv_dkvc, scale, use_base2, use_exp_sched, dq_steps, fp32_grads):
+        out, lse = _tokamax_fwd_op(
+            q, k, v, q_codes, fwd_rows, fwd_cols, fwd_bm, fwd_mn, fwd_na, p_blocks,
+            bq, bkv, bkvc, scale, use_base2, use_exp_sched,
+        )
+        ctx.save_for_backward(
+            q, k, v, out, lse, q_codes, dkv_rows, dkv_cols, dkv_bm, dkv_mn, dkv_na, p_blocks_t,
+        )
+        ctx.cfg = (bq, bkv, bkv_dkvc, scale, use_base2, dq_steps, fp32_grads)
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, do):
+        q, k, v, out, lse, q_codes, dkv_rows, dkv_cols, dkv_bm, dkv_mn, dkv_na, p_blocks_t = ctx.saved_tensors
+        bq, bkv, bkv_dkvc, scale, use_base2, dq_steps, fp32_grads = ctx.cfg
+        dq, dk, dv = _tokamax_bwd_op(
+            q, k, v, out, lse, do.contiguous(), q_codes,
+            dkv_rows, dkv_cols, dkv_bm, dkv_mn, dkv_na, p_blocks_t,
+            bq, bkv, bkv_dkvc, scale, use_base2, dq_steps, fp32_grads,
+        )
+        return (dq, dk, dv) + (None,) * 22
+
+
+class _DfTokamaxAttnReuse(torch.autograd.Function):
+    """Backward-only Tokamax Splash Attention reusing saved (out, lse) from forward without recomputing fwd."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, out_saved, lse_saved, q_codes,
+                dkv_rows, dkv_cols, dkv_bm, dkv_mn, dkv_na, p_blocks_t,
+                bq, bkv, bkv_dkvc, scale, use_base2, dq_steps, fp32_grads):
+        ctx.save_for_backward(
+            q, k, v, out_saved, lse_saved, q_codes, dkv_rows, dkv_cols, dkv_bm, dkv_mn, dkv_na, p_blocks_t,
+        )
+        ctx.cfg = (bq, bkv, bkv_dkvc, scale, use_base2, dq_steps, fp32_grads)
+        return out_saved.view_as(out_saved)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, do):
+        q, k, v, out, lse, q_codes, dkv_rows, dkv_cols, dkv_bm, dkv_mn, dkv_na, p_blocks_t = ctx.saved_tensors
+        bq, bkv, bkv_dkvc, scale, use_base2, dq_steps, fp32_grads = ctx.cfg
+        dq, dk, dv = _tokamax_bwd_op(
+            q, k, v, out, lse, do.contiguous(), q_codes,
+            dkv_rows, dkv_cols, dkv_bm, dkv_mn, dkv_na, p_blocks_t,
+            bq, bkv, bkv_dkvc, scale, use_base2, dq_steps, fp32_grads,
+        )
+        return (dq, dk, dv) + (None,) * 16
+
+
 class SplashDeviceMask:
-    """Device-resident Splash Attention MaskInfo buffers (updated in-place per static_key)."""
+    """Device-resident JAX Splash Attention MaskInfo buffers (updated in-place per static_key)."""
+
+    backend = "jax_splash"
 
     def __init__(self, q_codes_dev, window_dev, arrs, device):
-        import os
         small = os.environ.get("LBVA_TPU_SPLASH_SMEM_SMALL", "0") == "1"
         bm_dt = torch.int8 if small else torch.int32
         ix_dt = torch.int16 if small else torch.int32
@@ -168,10 +291,55 @@ class SplashDeviceMask:
         self.p_blocks_t.copy_(pbt)
 
 
+class TokamaxDeviceMask:
+    """Device-resident Tokamax 1D dynamic-grid MaskInfo buffers (updated in-place per static_key)."""
+
+    backend = "tokamax"
+
+    def __init__(self, q_codes_dev, window_dev, arrs, device, cfg):
+        to = lambda t: t.to(device=device, dtype=torch.int32)  # noqa: E731
+        self.fwd_rows = to(arrs["fwd_active_rows"])
+        self.fwd_cols = to(arrs["fwd_active_cols"])
+        self.fwd_bm = to(arrs["fwd_block_mask"])
+        self.fwd_mn = to(arrs["fwd_mask_next"])
+        self.fwd_na = to(arrs["fwd_num_active"])
+        self.dkv_rows = to(arrs["dkv_active_rows"])
+        self.dkv_cols = to(arrs["dkv_active_cols"])
+        self.dkv_bm = to(arrs["dkv_block_mask"])
+        self.dkv_mn = to(arrs["dkv_mask_next"])
+        self.dkv_na = to(arrs["dkv_num_active"])
+        self.p_qi = to(arrs["p_qi"])
+        self.p_kvi = to(arrs["p_kvi"])
+        self.bq, self.bkv = arrs["bq"], arrs["bkv"]
+        (_, _, self.bkvc, self.bkv_dkvc, self.use_base2,
+         self.use_exp_sched, self.dq_steps, self.fp32_grads) = cfg
+        self.static_key = arrs["static_key"]
+        pb, pbt = _tokamax_masks_op(q_codes_dev, self.p_qi, self.p_kvi, window_dev, self.bq, self.bkv)
+        self.p_blocks = pb
+        self.p_blocks_t = pbt
+
+    def update_inplace(self, q_codes_dev, window_dev, arrs):
+        self.fwd_rows.copy_(arrs["fwd_active_rows"])
+        self.fwd_cols.copy_(arrs["fwd_active_cols"])
+        self.fwd_bm.copy_(arrs["fwd_block_mask"])
+        self.fwd_mn.copy_(arrs["fwd_mask_next"])
+        self.fwd_na.copy_(arrs["fwd_num_active"])
+        self.dkv_rows.copy_(arrs["dkv_active_rows"])
+        self.dkv_cols.copy_(arrs["dkv_active_cols"])
+        self.dkv_bm.copy_(arrs["dkv_block_mask"])
+        self.dkv_mn.copy_(arrs["dkv_mask_next"])
+        self.dkv_na.copy_(arrs["dkv_num_active"])
+        self.p_qi.copy_(arrs["p_qi"])
+        self.p_kvi.copy_(arrs["p_kvi"])
+        pb, pbt = _tokamax_masks_op(q_codes_dev, self.p_qi, self.p_kvi, window_dev, self.bq, self.bkv)
+        self.p_blocks.copy_(pb)
+        self.p_blocks_t.copy_(pbt)
+
+
 class DeviceMask:
     """Device-resident mask tensors for one attention call site (reusable in-place)."""
 
-    def __init__(self, info: ta.BlockMaskInfo, device, splash_arrs=None):
+    def __init__(self, info: ta.BlockMaskInfo, device, splash_arrs=None, splash_backend=None, tokamax_cfg=None):
         to = lambda t: t.to(device=device, dtype=torch.int32)  # noqa: E731
         self.q_codes = to(info.q_code)
         self.kv_codes = to(info.kv_code)
@@ -182,9 +350,17 @@ class DeviceMask:
         self.static_key = info.static_key
         self.splash = None
         if not info.cross:
-            if splash_arrs is None:
-                splash_arrs = ta.build_splash_mask_arrays(info.q_code, int(info.window[0]), info.bq, info.bkv)
-            self.splash = SplashDeviceMask(self.q_codes, self.window, splash_arrs, device)
+            L = info.q_code.numel()
+            backend = splash_backend or _splash_backend_for_len(L)
+            if backend == "tokamax":
+                cfg = tokamax_cfg or _tokamax_cfg_for_len(L)
+                if splash_arrs is None:
+                    splash_arrs = ta.build_tokamax_mask_arrays(info.q_code, int(info.window[0]), cfg[0], cfg[1])
+                self.splash = TokamaxDeviceMask(self.q_codes, self.window, splash_arrs, device, cfg)
+            else:
+                if splash_arrs is None:
+                    splash_arrs = ta.build_splash_mask_arrays(info.q_code, int(info.window[0]), info.bq, info.bkv)
+                self.splash = SplashDeviceMask(self.q_codes, self.window, splash_arrs, device)
 
     def update_inplace(self, info: ta.BlockMaskInfo, splash_arrs=None):
         self.q_codes.copy_(info.q_code.to(dtype=torch.int32))
@@ -228,6 +404,15 @@ def df_attention(q, k, v, mask: DeviceMask, scale=None):
         return _dense_self_attn_f32(q, k, v, mask.q_codes, mask.window, scale)
     if (not mask.cross) and q.dtype == torch.bfloat16 and mask.splash is not None and os.environ.get("LBVA_TPU_USE_SPLASH", "1") == "1":
         sp = mask.splash
+        if getattr(sp, "backend", "jax_splash") == "tokamax":
+            return _DfTokamaxAttn.apply(
+                q.contiguous(), k.contiguous(), v.contiguous(), mask.q_codes,
+                sp.fwd_rows, sp.fwd_cols, sp.fwd_bm, sp.fwd_mn, sp.fwd_na,
+                sp.dkv_rows, sp.dkv_cols, sp.dkv_bm, sp.dkv_mn, sp.dkv_na,
+                sp.p_blocks, sp.p_blocks_t,
+                sp.bq, sp.bkv, sp.bkvc, sp.bkv_dkvc, scale,
+                sp.use_base2, sp.use_exp_sched, sp.dq_steps, sp.fp32_grads,
+            )
         return _DfSplashAttn.apply(
             q.contiguous(), k.contiguous(), v.contiguous(), mask.q_codes,
             sp.fwd_dn, sp.fwd_bm, sp.fwd_mn, sp.dkv_dn, sp.dkv_bm, sp.dkv_mn,
@@ -267,10 +452,17 @@ class TpuDfAttnFunc(torch.nn.Module):
         mask = TpuDfAttnFunc.self_mask
         sp = mask.splash
         scale = 1.0 / math.sqrt(q.shape[-1])
-        out, lse = _splash_fwd_op(
-            q.contiguous(), k.contiguous(), v.contiguous(), mask.q_codes,
-            sp.fwd_dn, sp.fwd_bm, sp.fwd_mn, sp.p_blocks, sp.bq, sp.bkv, scale,
-        )
+        if getattr(sp, "backend", "jax_splash") == "tokamax":
+            out, lse = _tokamax_fwd_op(
+                q.contiguous(), k.contiguous(), v.contiguous(), mask.q_codes,
+                sp.fwd_rows, sp.fwd_cols, sp.fwd_bm, sp.fwd_mn, sp.fwd_na, sp.p_blocks,
+                sp.bq, sp.bkv, sp.bkvc, scale, sp.use_base2, sp.use_exp_sched,
+            )
+        else:
+            out, lse = _splash_fwd_op(
+                q.contiguous(), k.contiguous(), v.contiguous(), mask.q_codes,
+                sp.fwd_dn, sp.fwd_bm, sp.fwd_mn, sp.p_blocks, sp.bq, sp.bkv, scale,
+            )
         return out.transpose(0, 1)[None], out, lse
 
     def forward_reuse(self, query, key, value, out_saved, lse_saved, dtype=torch.bfloat16):
@@ -282,11 +474,18 @@ class TpuDfAttnFunc(torch.nn.Module):
         mask = TpuDfAttnFunc.self_mask
         sp = mask.splash
         scale = 1.0 / math.sqrt(q.shape[-1])
-        out = _DfSplashAttnReuse.apply(
-            q.contiguous(), k.contiguous(), v.contiguous(), out_saved, lse_saved, mask.q_codes,
-            sp.fwd_dn, sp.fwd_bm, sp.fwd_mn, sp.dkv_dn, sp.dkv_bm, sp.dkv_mn,
-            sp.p_blocks, sp.p_blocks_t, sp.bq, sp.bkv, scale,
-        )
+        if getattr(sp, "backend", "jax_splash") == "tokamax":
+            out = _DfTokamaxAttnReuse.apply(
+                q.contiguous(), k.contiguous(), v.contiguous(), out_saved, lse_saved, mask.q_codes,
+                sp.dkv_rows, sp.dkv_cols, sp.dkv_bm, sp.dkv_mn, sp.dkv_na, sp.p_blocks_t,
+                sp.bq, sp.bkv, sp.bkv_dkvc, scale, sp.use_base2, sp.dq_steps, sp.fp32_grads,
+            )
+        else:
+            out = _DfSplashAttnReuse.apply(
+                q.contiguous(), k.contiguous(), v.contiguous(), out_saved, lse_saved, mask.q_codes,
+                sp.fwd_dn, sp.fwd_bm, sp.fwd_mn, sp.dkv_dn, sp.dkv_bm, sp.dkv_mn,
+                sp.p_blocks, sp.p_blocks_t, sp.bq, sp.bkv, scale,
+            )
         return out.transpose(0, 1)[None]
 
     @staticmethod
@@ -295,13 +494,24 @@ class TpuDfAttnFunc(torch.nn.Module):
         seq, frame, noise, text = ta.build_mask_ids(latent_shape, action_shape, padded_length, chunk_size,
                                                     patch_size)
         code = ta.encode_codes(seq, frame, noise)
-        # Fixed shape caps invariant across chunk_size (1..4) and window_size (0..64) -> 0 recompiles.
-        w_fwd, w_dkv, p_cap = ta.splash_caps_for_shape(latent_shape, action_shape, padded_length, patch_size)
-        splash_arrs = ta.build_splash_mask_arrays(code, window_size, w_fwd=w_fwd, w_dkv=w_dkv, p_cap=p_cap)
+        L = code.numel()
+        use_sp = os.environ.get("LBVA_TPU_USE_SPLASH", "1") == "1"
+        backend = _splash_backend_for_len(L)
+        tokamax_cfg = None
+        if backend == "tokamax":
+            tokamax_cfg = _tokamax_cfg_for_len(L)
+            bq, bkv = tokamax_cfg[0], tokamax_cfg[1]
+            a_cap, p_cap = ta.tokamax_caps_for_shape(latent_shape, action_shape, padded_length, patch_size,
+                                                     bq=bq, bkv=bkv)
+            splash_arrs = ta.build_tokamax_mask_arrays(code, window_size, bq=bq, bkv=bkv, a_cap=a_cap, p_cap=p_cap)
+        else:
+            # Fixed shape caps invariant across chunk_size (1..4) and window_size (0..64) -> 0 recompiles.
+            w_fwd, w_dkv, p_cap = ta.splash_caps_for_shape(latent_shape, action_shape, padded_length, patch_size)
+            splash_arrs = ta.build_splash_mask_arrays(code, window_size, w_fwd=w_fwd, w_dkv=w_dkv, p_cap=p_cap)
         # Build legacy BlockMaskInfo with fixed width cap so fallback f32 path also has stable shape.
         self_info = ta.build_block_mask_info(code, code, window_size)
-        use_sp = os.environ.get("LBVA_TPU_USE_SPLASH", "1") == "1"
-        skey = ("self", splash_arrs["static_key"] if use_sp else self_info.static_key, str(device), use_sp)
+        skey = ("self", backend, tokamax_cfg,
+                splash_arrs["static_key"] if use_sp else self_info.static_key, str(device), use_sp)
         if skey in TpuDfAttnFunc._mask_cache:
             dm = TpuDfAttnFunc._mask_cache[skey]
             if use_sp:
@@ -311,7 +521,8 @@ class TpuDfAttnFunc(torch.nn.Module):
             else:
                 dm.update_inplace(self_info, splash_arrs=None)
         else:
-            dm = DeviceMask(self_info, device, splash_arrs=splash_arrs)
+            dm = DeviceMask(self_info, device, splash_arrs=splash_arrs,
+                            splash_backend=backend, tokamax_cfg=tokamax_cfg)
             TpuDfAttnFunc._mask_cache[skey] = dm
         TpuDfAttnFunc.self_mask = dm
 

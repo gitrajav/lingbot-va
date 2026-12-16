@@ -406,3 +406,86 @@ def splash_self_bwd(q, k, v, out, lse, do, q_codes,
     dk = jnp.where(valid, dk, jnp.zeros_like(dk))
     dv = jnp.where(valid, dv, jnp.zeros_like(dv))
     return dq, dk, dv
+
+
+# ------------------------------------------------------------------ Tokamax Splash-backed bf16 self-attention
+
+def build_tokamax_partial_masks(q_codes, p_qi, p_kvi, window, *, bq, bkv):
+    """Materialize int8[P, bq, bkv] and int8[P, bkv, bq] partial block masks directly on TPU."""
+    blocks, blocks_t = build_partial_masks(q_codes, p_qi, p_kvi, window, bq=bq, bkv=bkv)
+    return blocks.astype(jnp.int8), blocks_t.astype(jnp.int8)
+
+
+def tokamax_self_fwd(q, k, v, q_codes, fwd_rows, fwd_cols, fwd_bm, fwd_mn, fwd_num_active, partial_blocks, *,
+                     bq, bkv, bkv_compute, scale, use_base2_exp=True, use_exp_sched=False):
+    """BF16 self-attention forward via vendored Tokamax Splash Attention with 1D dynamic active-block MaskInfo."""
+    from .tokamax_splash_attention import base as tbase
+    from .tokamax_splash_attention import splash_attention_kernel as tsk
+    from .tokamax_splash_attention import splash_attention_mask_info as tsmi
+
+    cfg = tsk.SplashConfig(
+        block_q=bq, block_kv=bkv, block_kv_compute=bkv_compute,
+        block_q_dkv=bq, block_kv_dkv=bkv, block_kv_dkv_compute=bkv_compute,
+        use_fused_bwd_kernel=True,
+        use_base2_exp=use_base2_exp,
+        dq_reduction_steps=3,
+        use_experimental_scheduler=use_exp_sched,
+    )
+    mi = tsmi.MaskInfo(
+        mask_next=fwd_mn, active_rows=fwd_rows, active_cols=fwd_cols,
+        block_mask=fwd_bm, num_active_blocks=fwd_num_active,
+        partial_mask_blocks=partial_blocks, q_sequence=None, kv_sequence=None,
+    )
+    q_scaled = (q.astype(jnp.float32) * scale).astype(q.dtype)
+    out, stats = tsk._splash_attention_forward(
+        mask_info=mi, q=q_scaled, k=k, v=v,
+        segment_ids=None, sinks=None, mask_value=tbase.DEFAULT_MASK_VALUE,
+        is_mqa=False, config=cfg, save_residuals=True,
+        mask_function=None, fwd_mask_sparsity=1.0,
+    )
+    valid = (q_codes != 0)[None, :, None]
+    out = jnp.where(valid, out, jnp.zeros_like(out))
+    return out, stats["logsumexp"]
+
+
+def tokamax_self_bwd(q, k, v, out, lse, do, q_codes,
+                     dkv_rows, dkv_cols, dkv_bm, dkv_mn, dkv_num_active, partial_blocks_t, *,
+                     bq, bkv, bkv_dkv_compute, scale, use_base2_exp=True, dq_reduction_steps=3, fp32_grads=False):
+    """BF16 self-attention fused backward (single-pass dq+dk+dv) via vendored Tokamax Splash Attention."""
+    from .tokamax_splash_attention import base as tbase
+    from .tokamax_splash_attention import splash_attention_kernel as tsk
+    from .tokamax_splash_attention import splash_attention_mask_info as tsmi
+
+    cfg = tsk.SplashConfig(
+        block_q=bq, block_kv=bkv, block_kv_compute=bkv_dkv_compute,
+        block_q_dkv=bq, block_kv_dkv=bkv, block_kv_dkv_compute=bkv_dkv_compute,
+        use_fused_bwd_kernel=True,
+        use_base2_exp=use_base2_exp,
+        dq_reduction_steps=dq_reduction_steps if dq_reduction_steps > 0 else None,
+    )
+    valid = (q_codes != 0)[None, :, None]
+    do_clean = jnp.where(valid, do, jnp.zeros_like(do)).astype(q.dtype)
+    out_clean = jnp.where(valid, out, jnp.zeros_like(out))
+    q_scaled = (q.astype(jnp.float32) * scale).astype(q.dtype)
+    di = jnp.einsum("hsd,hsd->hs", out_clean.astype(jnp.float32), do_clean.astype(jnp.float32))
+
+    dkv_mi = tsmi.MaskInfo(
+        mask_next=dkv_mn, active_rows=dkv_rows, active_cols=dkv_cols,
+        block_mask=dkv_bm, num_active_blocks=dkv_num_active,
+        partial_mask_blocks=partial_blocks_t, q_sequence=None, kv_sequence=None,
+    )
+    dq, dk, dv = tsk._splash_attention_bwd_dkv(
+        q=q_scaled, k=k, v=v, segment_ids=None,
+        logsumexp=lse, do=do_clean, di=di,
+        bq=bq, bkv=bkv, bkv_compute=bkv_dkv_compute, is_mqa=False,
+        mask_info=dkv_mi, mask_value=tbase.DEFAULT_MASK_VALUE,
+        mask_function=None, config=cfg, dkv_mask_sparsity=1.0,
+        return_fp32_grads=fp32_grads,
+    )
+    dq = (dq.astype(jnp.float32) * scale).astype(q.dtype)
+    dk = dk.astype(k.dtype)
+    dv = dv.astype(v.dtype)
+    dq = jnp.where(valid, dq, jnp.zeros_like(dq))
+    dk = jnp.where(valid, dk, jnp.zeros_like(dk))
+    dv = jnp.where(valid, dv, jnp.zeros_like(dv))
+    return dq, dk, dv

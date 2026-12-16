@@ -19,6 +19,7 @@ recompiled only when the padded length or the grid width bucket changes.
 """
 import math
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -124,23 +125,99 @@ def _block_tuples(code, block):
     return out
 
 
+def _classify_multi_win(q_code, kv_code, bq, bkv, windows, cross):
+    """Exact int8[nq, nkv] block classification (0 empty, 1 partial, 2 full) for one or more windows.
+
+    Avoids padding every block to the global max unique-code count (which inflates LIBERO action blocks
+    64x) by prefiltering on per-block (seq, frame) bounds and evaluating only actual unique codes.
+    """
+    nq = q_code.numel() // bq
+    nkv = kv_code.numel() // bkv
+    same = (q_code is kv_code) and (bq == bkv)
+    q_np = q_code.detach().cpu().numpy().astype(np.int64).reshape(nq, bq)
+    k_np = q_np if same else kv_code.detach().cpu().numpy().astype(np.int64).reshape(nkv, bkv)
+
+    def _prep(arr):
+        seqs, frms, nois = [], [], []
+        has_v = np.zeros(arr.shape[0], dtype=bool)
+        smin = np.zeros(arr.shape[0], dtype=np.int64)
+        smax = np.zeros(arr.shape[0], dtype=np.int64)
+        fmin = np.zeros(arr.shape[0], dtype=np.int64)
+        fmax = np.zeros(arr.shape[0], dtype=np.int64)
+        for idx in range(arr.shape[0]):
+            u = np.unique(arr[idx])
+            s = (u >> _SEQ_SHIFT) - 1
+            f = ((u >> 1) & ((1 << _FRAME_BITS) - 1)) - 1
+            n = u & 1
+            seqs.append(s)
+            frms.append(f)
+            nois.append(n)
+            v = s >= 0
+            if v.any():
+                has_v[idx] = True
+                smin[idx], smax[idx] = int(s[v].min()), int(s[v].max())
+                fmin[idx], fmax[idx] = int(f[v].min()), int(f[v].max())
+        return seqs, frms, nois, has_v, smin, smax, fmin, fmax
+
+    qs, qf, qn, qv, qsmin, qsmax, qfmin, qfmax = _prep(q_np)
+    if same:
+        ks, kf, kn, kv, ksmin, ksmax, kfmin, kfmax = qs, qf, qn, qv, qsmin, qsmax, qfmin, qfmax
+    else:
+        ks, kf, kn, kv, ksmin, ksmax, kfmin, kfmax = _prep(k_np)
+
+    max_win = max(int(w) for w in windows)
+    out_list = [np.zeros((nq, nkv), dtype=np.int8) for _ in windows]
+    win_ints = [int(w) for w in windows]
+
+    for i in range(nq):
+        if not qv[i]:
+            continue
+        cand = kv & (qsmax[i] >= ksmin) & (qsmin[i] <= ksmax)
+        if not cross:
+            cand &= (qfmin[i] - kfmax <= max_win) & (kfmin - qfmax[i] <= max_win)
+        j_list = np.flatnonzero(cand)
+        if j_list.size == 0:
+            continue
+        sq = qs[i][:, None]
+        fq = qf[i][:, None]
+        nq_ = qn[i][:, None]
+        u_q = sq.shape[0]
+        sk_cat = np.concatenate([ks[j] for j in j_list])[None, :]
+        lens = np.array([ks[j].shape[0] for j in j_list], dtype=np.int64)
+        offs = np.empty(j_list.size, dtype=np.int64)
+        offs[0] = 0
+        if j_list.size > 1:
+            np.cumsum(lens[:-1], out=offs[1:])
+        if cross:
+            m = (sq == sk_cat) & (sq >= 0) & (sk_cat >= 0)
+            col_any = m.any(axis=0)
+            col_all = m.all(axis=0)
+            b_any = np.logical_or.reduceat(col_any, offs)
+            b_all = np.logical_and.reduceat(col_all, offs)
+            kd = np.where(b_all, 2, np.where(b_any, 1, 0)).astype(np.int8)
+            for out in out_list:
+                out[i, j_list] = kd
+        else:
+            fk_cat = np.concatenate([kf[j] for j in j_list])[None, :]
+            nk_cat = np.concatenate([kn[j] for j in j_list])[None, :]
+            c2c = (nq_ == 1) & (nk_cat == 1) & (fk_cat <= fq)
+            n2c = (nq_ == 0) & (nk_cat == 1) & (fk_cat < fq)
+            n2n = (nq_ == 0) & (nk_cat == 0) & (fk_cat == fq)
+            base_m = (c2c | n2c | n2n) & (sq == sk_cat) & (sq >= 0) & (sk_cat >= 0)
+            df = np.abs(fq - fk_cat)
+            for w_idx, win in enumerate(win_ints):
+                m = base_m & (df <= win)
+                col_any = m.any(axis=0)
+                col_all = m.all(axis=0)
+                b_any = np.logical_or.reduceat(col_any, offs)
+                b_all = np.logical_and.reduceat(col_all, offs)
+                out_list[w_idx][i, j_list] = np.where(b_all, 2, np.where(b_any, 1, 0)).astype(np.int8)
+    return [torch.from_numpy(o) for o in out_list]
+
+
 def _classify(q_code, kv_code, bq, bkv, window_size, cross):
     """int8[nq, nkv]: 0 empty, 1 partial, 2 full, from the exact element predicate on unique codes."""
-    tq, tk = _block_tuples(q_code, bq), _block_tuples(kv_code, bkv)
-    pq, pk = tq >= 0, tk >= 0
-    sq, fq, nq = decode_codes(tq.clamp_min(0))
-    sk, fk, nk = decode_codes(tk.clamp_min(0))
-    A = lambda x: x[:, None, :, None]  # noqa: E731
-    Bk = lambda x: x[None, :, None, :]  # noqa: E731
-    if cross:
-        m = (A(sq) == Bk(sk)) & (A(sq) >= 0) & (Bk(sk) >= 0)
-    else:
-        m = _pair_self(A(sq), A(fq), A(nq), Bk(sk), Bk(fk), Bk(nk), int(window_size))
-    present = A(pq) & Bk(pk)
-    any_ = (m & present).flatten(2).any(-1)
-    all_ = (m | ~present).flatten(2).all(-1)
-    kind = torch.where(all_, 2, torch.where(any_, 1, 0)).to(torch.int8)
-    return kind
+    return _classify_multi_win(q_code, kv_code, bq, bkv, (int(window_size),), cross)[0]
 
 
 def _compact(kind, multiple):
@@ -208,31 +285,16 @@ def splash_caps_for_shape(latent_shape, action_shape, padded_length, patch_size,
     if key in _SPLASH_CAPS_CACHE:
         return _SPLASH_CAPS_CACHE[key]
     max_wf, max_wd, max_p = 1, 1, 1
+    wins = (4, 8, 12, 16, 20, 24, 32, 48, 64)
     for ch in (1, 2, 3, 4):
         seq, frame, noise, _ = build_mask_ids(latent_shape, action_shape, padded_length, ch, patch_size)
         code = encode_codes(seq, frame, noise)
-        tq = _block_tuples(code, bq)
-        tk = tq if bq == bkv else _block_tuples(code, bkv)
-        pq, pk = tq >= 0, tk >= 0
-        sq, fq, nq_c = decode_codes(tq.clamp_min(0))
-        sk, fk, nk_c = decode_codes(tk.clamp_min(0))
-        A = lambda x: x[:, None, :, None]  # noqa: E731
-        Bk = lambda x: x[None, :, None, :]  # noqa: E731
-        base = (((A(nq_c) == 1) & (Bk(nk_c) == 1) & (Bk(fk) <= A(fq)))
-                | ((A(nq_c) == 0) & (Bk(nk_c) == 1) & (Bk(fk) < A(fq)))
-                | ((A(nq_c) == 0) & (Bk(nk_c) == 0) & (Bk(fk) == A(fq)))) & (A(sq) == Bk(sk)) & (A(sq) >= 0) & (Bk(sk) >= 0)
-        df = (A(fq) - Bk(fk)).abs()
-        present = A(pq) & Bk(pk)
-        pad_blks = [b for b in range(tq.shape[0]) if (code[b * bq:(b + 1) * bq] == 0).any()] if padded_length > 0 else []
-        # Smaller windows convert full blocks into partial blocks; sweep representative windows to bound p_cap.
-        for win in (4, 8, 12, 16, 20, 24, 32, 48, 64):
-            m = base & (df <= win)
-            any_ = (m & present).flatten(2).any(-1)
-            all_ = (m | ~present).flatten(2).all(-1)
-            kind = torch.where(all_, 2, torch.where(any_, 1, 0)).to(torch.int8)
-            for b in pad_blks:
-                if int(kind[b, b]) == 0:
-                    kind[b, b] = 1
+        pad_blks = _pad_diagonal_blocks(code, bq, bkv) if padded_length > 0 else ()
+        kinds = _classify_multi_win(code, code, bq, bkv, wins, False)
+        for win, kind in zip(wins, kinds):
+            for qb, kvb in pad_blks:
+                if int(kind[qb, kvb]) == 0:
+                    kind[qb, kvb] = 1
             if win == 64:
                 max_wf = max(max_wf, int((kind > 0).sum(1).max().item()))
                 max_wd = max(max_wd, int((kind > 0).sum(0).max().item()))
@@ -352,6 +414,197 @@ def build_splash_mask_arrays(q_code, window_size, bq=SPLASH_BLOCK_Q, bkv=SPLASH_
         "p_qi": p_qi, "p_kvi": p_kvi, "bq": bq, "bkv": bkv,
         "static_key": (L, bq, bkv, w_fwd, w_dkv, p_cap),
     }
+
+
+_TOKAMAX_CAPS_CACHE = {}
+
+
+def _pad_diagonal_blocks(code, bq, bkv):
+    """Set of (q_blk, kv_blk) pairs covering padding token diagonals."""
+    pad_idx = torch.nonzero(code == 0, as_tuple=False).flatten()
+    if pad_idx.numel() == 0:
+        return ()
+    return sorted(set(zip((pad_idx // bq).tolist(), (pad_idx // bkv).tolist())))
+
+
+def tokamax_caps_for_shape(latent_shape, action_shape, padded_length, patch_size,
+                           bq=SPLASH_BLOCK_Q, bkv=SPLASH_BLOCK_KV):
+    """Cached upper-bound (a_cap, p_cap) for Tokamax 1D dynamic grid across chunk 1..4, window 0..64."""
+    key = (tuple(latent_shape), tuple(action_shape), int(padded_length), tuple(patch_size), int(bq), int(bkv))
+    if key in _TOKAMAX_CAPS_CACHE:
+        return _TOKAMAX_CAPS_CACHE[key]
+    max_a, max_p = 1, 1
+    wins = (4, 8, 12, 16, 20, 24, 32, 48, 64)
+    for ch in (1, 2, 3, 4):
+        seq, frame, noise, _ = build_mask_ids(latent_shape, action_shape, padded_length, ch, patch_size)
+        code = encode_codes(seq, frame, noise)
+        pad_blks = _pad_diagonal_blocks(code, bq, bkv) if padded_length > 0 else ()
+        kinds = _classify_multi_win(code, code, bq, bkv, wins, False)
+        for kind in kinds:
+            for qb, kvb in pad_blks:
+                if int(kind[qb, kvb]) == 0:
+                    kind[qb, kvb] = 1
+            active = kind > 0
+            n_act_f = int(active.sum().item()) + int((~active.any(dim=1)).sum().item())
+            n_act_d = int(active.sum().item()) + int((~active.any(dim=0)).sum().item())
+            max_a = max(max_a, n_act_f, n_act_d)
+            max_p = max(max_p, int((kind == 1).sum().item()))
+    a_cap = max(32, ((max_a + 127) // 128) * 128)
+    p_cap = max(32, ((max_p + 127) // 128) * 128)
+    _TOKAMAX_CAPS_CACHE[key] = (a_cap, p_cap)
+    return _TOKAMAX_CAPS_CACHE[key]
+
+
+def _tokamax_1d_schedule(kind_np, pid_grid, is_dkv, a_cap):
+    """Build Tokamax 1D dynamic-grid arrays (active_rows, active_cols, block_mask, mask_next, num_active)."""
+    bm_2d = kind_np.T if is_dkv else kind_np
+    pg = pid_grid.T if is_dkv else pid_grid
+    active_mask = bm_2d > 0
+    empty_rows = ~active_mask.any(axis=1)
+    if empty_rows.any():
+        active_mask = active_mask.copy()
+        active_mask[empty_rows, 0] = True
+    coords = np.argwhere(active_mask)
+    n_act = int(coords.shape[0])
+    # Pad active_rows with -1 so find_bounds() sees active_rows[n_act - 1] != active_rows[n_act] (bounds_end=1).
+    active_rows = np.full(a_cap, -1, dtype=np.int32)
+    active_cols = np.zeros(a_cap, dtype=np.int32)
+    block_mask = np.zeros(a_cap, dtype=np.int32)
+    mask_next = np.zeros(a_cap, dtype=np.int32)
+    if n_act > 0:
+        r_idx = coords[:, 0].astype(np.int32)
+        c_idx = coords[:, 1].astype(np.int32)
+        active_rows[:n_act] = r_idx
+        active_cols[:n_act] = c_idx
+        bms = bm_2d[r_idx, c_idx].astype(np.int32)
+        block_mask[:n_act] = bms
+        pids = pg[r_idx, c_idx]
+        is_part = pids >= 0
+        if is_part.any():
+            first_pid = int(pids[int(np.argmax(is_part))])
+            idx_arr = np.where(is_part, np.arange(n_act, dtype=np.int32), n_act)
+            next_idx = np.minimum.accumulate(idx_arr[::-1])[::-1]
+            mask_next[:n_act] = np.where(next_idx < n_act, pids[np.minimum(next_idx, n_act - 1)], first_pid)
+    return (
+        torch.from_numpy(active_rows),
+        torch.from_numpy(active_cols),
+        torch.from_numpy(block_mask),
+        torch.from_numpy(mask_next),
+        torch.tensor([n_act], dtype=torch.int32),
+    )
+
+
+def build_tokamax_mask_arrays(q_code, window_size, bq=SPLASH_BLOCK_Q, bkv=SPLASH_BLOCK_KV,
+                              a_cap=None, p_cap=None):
+    """Build 1D dynamic active-block MaskInfo metadata arrays on CPU for Tokamax Splash Attention.
+
+    Returns dict with int32 tensors:
+      fwd_active_rows, fwd_active_cols, fwd_block_mask, fwd_mask_next: [a_cap]
+      fwd_num_active: [1]
+      dkv_active_rows, dkv_active_cols, dkv_block_mask, dkv_mask_next: [a_cap]
+      dkv_num_active: [1]
+      p_qi, p_kvi: [p_cap]
+      static_key: (L, bq, bkv, a_cap, p_cap)
+    """
+    L = q_code.numel()
+    if L % bq or L % bkv:
+        raise ValueError(f"length {L} must be a multiple of {bq}, {bkv}")
+    kind = _classify(q_code, q_code, bq, bkv, window_size, False)
+    nq, nkv = kind.shape
+    if (q_code == 0).any():
+        for qb, kvb in _pad_diagonal_blocks(q_code, bq, bkv):
+            if int(kind[qb, kvb]) == 0:
+                kind[qb, kvb] = 1
+
+    kind_np = kind.numpy()
+    p_coords = np.argwhere(kind_np == 1)
+    n_part = int(p_coords.shape[0])
+    pid_grid = np.full((nq, nkv), -1, dtype=np.int32)
+    if n_part > 0:
+        pid_grid[p_coords[:, 0], p_coords[:, 1]] = np.arange(n_part, dtype=np.int32)
+
+    active = kind_np > 0
+    n_act_f = int(active.sum()) + int((~active.any(axis=1)).sum())
+    n_act_d = int(active.sum()) + int((~active.any(axis=0)).sum())
+    n_act_need = max(n_act_f, n_act_d, 1)
+    if a_cap is None or n_act_need > a_cap:
+        a_cap = max(32, ((n_act_need + 127) // 128) * 128)
+    if p_cap is None or n_part > p_cap:
+        p_cap = max(32, ((max(n_part, 1) + 127) // 128) * 128)
+
+    p_qi = torch.zeros(p_cap, dtype=torch.int32)
+    p_kvi = torch.zeros(p_cap, dtype=torch.int32)
+    if n_part > 0:
+        p_qi[:n_part] = torch.from_numpy(p_coords[:, 0].astype(np.int32))
+        p_kvi[:n_part] = torch.from_numpy(p_coords[:, 1].astype(np.int32))
+
+    fwd_r, fwd_c, fwd_bm, fwd_mn, fwd_na = _tokamax_1d_schedule(kind_np, pid_grid, False, a_cap)
+    dkv_r, dkv_c, dkv_bm, dkv_mn, dkv_na = _tokamax_1d_schedule(kind_np, pid_grid, True, a_cap)
+
+    return {
+        "fwd_active_rows": fwd_r, "fwd_active_cols": fwd_c, "fwd_block_mask": fwd_bm,
+        "fwd_mask_next": fwd_mn, "fwd_num_active": fwd_na,
+        "dkv_active_rows": dkv_r, "dkv_active_cols": dkv_c, "dkv_block_mask": dkv_bm,
+        "dkv_mask_next": dkv_mn, "dkv_num_active": dkv_na,
+        "p_qi": p_qi, "p_kvi": p_kvi, "bq": bq, "bkv": bkv,
+        "static_key": (L, bq, bkv, a_cap, p_cap),
+    }
+
+
+def reconstruct_tokamax_masks(tokamax_arrs, q_code, window_size):
+    """Reconstruct dense bool[L, L] masks from BOTH Tokamax fwd and dkv 1D schedules (CPU verification helper)."""
+    L = int(q_code.numel())
+    bq, bkv = int(tokamax_arrs["bq"]), int(tokamax_arrs["bkv"])
+    nq, nkv = L // bq, L // bkv
+    p_qi = tokamax_arrs["p_qi"].numpy()
+    p_kvi = tokamax_arrs["p_kvi"].numpy()
+    qc = q_code.long()
+
+    def _run_dir(prefix, is_dkv):
+        rows = tokamax_arrs[f"{prefix}_active_rows"].numpy()
+        cols = tokamax_arrs[f"{prefix}_active_cols"].numpy()
+        bm = tokamax_arrs[f"{prefix}_block_mask"].numpy()
+        mn = tokamax_arrs[f"{prefix}_mask_next"].numpy()
+        n_act = int(tokamax_arrs[f"{prefix}_num_active"].item())
+        a_cap = int(rows.shape[0])
+        assert 0 < n_act <= a_cap
+        # Mirror tokamax find_bounds(active_rows)
+        b_start = (rows != np.roll(rows, 1)).astype(np.int32)
+        b_end = (rows != np.roll(rows, -1)).astype(np.int32)
+        b_start[0] = 1
+        b_end[-1] = 1
+        assert b_start[0] == 1 and b_end[n_act - 1] == 1, "active slice must start and terminate cleanly"
+
+        out = torch.zeros((L, L), dtype=torch.bool)
+        seen_rows = set()
+        seen_pairs = set()
+        cur_row = None
+        for k in range(n_act):
+            r, c, kd = int(rows[k]), int(cols[k]), int(bm[k])
+            if b_start[k]:
+                assert cur_row is None and r not in seen_rows, f"row {r} re-initialized at k={k}"
+                cur_row = r
+                seen_rows.add(r)
+            assert r == cur_row, f"row changed without bounds_start at k={k}"
+            assert (r, c) not in seen_pairs, f"duplicate block ({r},{c}) at k={k}"
+            seen_pairs.add((r, c))
+            qb, kvb = (c, r) if is_dkv else (r, c)
+            rs, cs = slice(qb * bq, (qb + 1) * bq), slice(kvb * bkv, (kvb + 1) * bkv)
+            if kd == 2:
+                out[rs, cs] = True
+            elif kd == 1:
+                pid = int(mn[k])
+                assert int(p_qi[pid]) == qb and int(p_kvi[pid]) == kvb, (
+                    f"{prefix} mask_next[{k}]={pid} -> ({p_qi[pid]},{p_kvi[pid]}) != ({qb},{kvb})"
+                )
+                out[rs, cs] = kernel_predicate(qc[rs, None], qc[None, cs], int(window_size), False)
+            if b_end[k]:
+                cur_row = None
+        expected_rows = nkv if is_dkv else nq
+        assert len(seen_rows) == expected_rows, f"{prefix} visited {len(seen_rows)} != {expected_rows} rows"
+        return out
+
+    return _run_dir("fwd", False), _run_dir("dkv", True)
 
 
 def kernel_dense_self_mask(seq_ids, frame_ids, noise_ids, window_size, block_q=SPLASH_BLOCK_Q,

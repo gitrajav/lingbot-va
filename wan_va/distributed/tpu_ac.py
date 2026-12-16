@@ -92,7 +92,7 @@ class TpuAdaptiveAcBlock(nn.Module):
             return self._c_std(hidden_states, encoder_hidden_states, temb, rotary_emb, update_cache, cache_name)
 
         ss_min = int(os.environ.get("LBVA_TPU_SAVE_SPLASH_MIN_LEN", "16384"))
-        ss_max = int(os.environ.get("LBVA_TPU_SAVE_SPLASH_MAX_LEN", "65536"))
+        ss_max = int(os.environ.get("LBVA_TPU_SAVE_SPLASH_MAX_LEN", "106496"))
         if ss_max > 0 and ss_min <= L <= ss_max and isinstance(cache_name, tuple) and hidden_states.dtype == torch.bfloat16:
             attn_cls = type(self._block.attn1.attn_op)
             sm = getattr(attn_cls, "self_mask", None)
