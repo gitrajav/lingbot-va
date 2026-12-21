@@ -51,3 +51,27 @@ This branch (`torchtpu-v7x`, based on `Robbyant/lingbot-va@7c6ffa9`) adds native
     python tests/rope_real_check.py
     python tests/test_tpu_hardening.py
     ```
+
+## Benchmark sampling
+
+Use the flags **before** `--` on the launcher. Omitting both flags leaves the training config unchanged. With the packed harness, choose:
+
+| Launcher flags | Training behavior |
+| --- | --- |
+| `--schedule upstream_random` | Draw a fresh chunk (1–4) and window (4–64) per rank and microbatch using the upstream CPU draws. |
+| `--schedule det_v1` | Draw one seeded pair per optimizer step shared across ranks and microbatches. |
+| `--schedule det_v1 --window-size 64` | Same seeded chunks, fixed window for stress testing. |
+
+Example inside the TPU container, with prepared packs and weights:
+
+```bash
+python tpu_scripts/train_tpu.py --nproc 8 --schedule upstream_random -- \
+  --config-name robotwin_harness --save-root "$OUTPUT" \
+  --set attn_mode=tpu_df --set wan22_pretrained_model_name_or_path="$WEIGHTS" \
+  --set pack_root="$PACK_ROOT" --set sample_order=stream --set stream_file="$STREAM" \
+  --set seed=0 --set num_steps=20 --set load_worker=0
+```
+
+Use a fresh output path and a stream covering the requested steps and seed. For the harness with deterministic inputs, upstream sampling seeds the CPU RNG once per global rank; draws depend on RNG consumption, not a step key. Training noise stays keyed and evaluation keeps its row-keyed schedule. This reproduces the sampling rule, not the entire upstream data pipeline. Do not combine launcher flags with sampling overrides via `--set`.
+
+For upstream sampling, inspect `chunk_window_by_micro_rank[microbatch][global_rank]` in each training record. Values are `[chunk_size, window_size]`; individual draws can coincide. The legacy scalar fields describe only rank 0's first microbatch. Do not use fixed-window attention FLOPs for these runs.

@@ -84,12 +84,28 @@ def _worker(local_rank, node_rank, nproc, nnodes, train_argv):
     train.main()
 
 
-def main():
+def parse_launch_args(args=None):
+    """Translate explicit sampling flags; preserve legacy config defaults otherwise."""
     ap = argparse.ArgumentParser()
+    ap.add_argument('--schedule', choices=('upstream_random', 'det_v1'))
+    ap.add_argument('--window-size', type=int, help='Pin a window in 4..64 with --schedule det_v1')
     ap.add_argument("--nproc", type=int, default=8)
     ap.add_argument("train_argv", nargs=argparse.REMAINDER)
-    a = ap.parse_args()
-    argv = a.train_argv[1:] if a.train_argv[:1] == ["--"] else a.train_argv
+    a = ap.parse_args(args)
+    argv = a.train_argv[1:] if a.train_argv[:1] == ['--'] else a.train_argv
+    if a.window_size is not None and (a.schedule != 'det_v1' or not 4 <= a.window_size <= 64):
+        ap.error('--window-size requires --schedule det_v1 and a value in 4..64')
+    if a.schedule:
+        if any(arg.removeprefix('--set=').startswith(('chunk_window_schedule=', 'force_window_size='))
+               for arg in argv):
+            ap.error('do not combine --schedule with sampling overrides after --')
+        argv.extend(['--set', f'chunk_window_schedule={a.schedule}',
+                     '--set', f'force_window_size={a.window_size}'])
+    return a, argv
+
+
+def main():
+    a, argv = parse_launch_args()
 
     topo_name = os.environ.get("LBVA_TOPOLOGY", "2x2x1")
     hostnames_env = os.environ.get("TPU_WORKER_HOSTNAMES", "")

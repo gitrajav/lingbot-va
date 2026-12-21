@@ -54,6 +54,7 @@ from utils.det import (
     det_v1_eval_schedule,
     det_v1_schedule,
     eval_sample_generator,
+    key_to_seed,
     sample_timestep_id_keyed,
     train_sample_generator,
 )
@@ -171,8 +172,16 @@ class Trainer:
         self.force_window_size = getattr(config, 'force_window_size', None)
         self.sample_order = getattr(config, 'sample_order', 'upstream')
         self.gradient_accumulation_steps = getattr(config, 'gradient_accumulation_steps', 1)
+        if self.chunk_window_schedule == 'upstream_random' and self.force_window_size is not None:
+            raise ValueError('upstream_random requires force_window_size=None')
         if self.deterministic_inputs:
             torch.manual_seed(self.seed)
+            if self.chunk_window_schedule == 'upstream_random':
+                # Upstream draws from the CPU RNG on every microbatch. Avoid
+                # identical streams across ranks without changing device seeds
+                # or the keyed noise generator. Resume restores CPU RNG below.
+                torch.default_generator.manual_seed(
+                    key_to_seed('lbva-upstream', self.seed, config.rank))
         self.data_source = getattr(config, 'data_source', 'lerobot')
         collate_fn = None
         self.train_dataset = None
@@ -1021,6 +1030,10 @@ class Trainer:
 
                     # Global (micro, rank) order, matching the keyed noise positions.
                     micro = [info_all[r][m] for m in range(len(info_all[0])) for r in range(len(info_all))]
+                    sampling = {}
+                    if self.chunk_window_schedule == 'upstream_random' and self.deterministic_inputs:
+                        sampling['chunk_window_by_micro_rank'] = [
+                            [[i['chunk_size'], i['window_size']] for i in group] for group in zip(*info_all)]
                     tokens = sum(i['seq_len_unpadded'] for i in micro)
                     recompiles, graph_breaks = lbva_metrics.compile_stats()
                     seq_lens_seen.update(i['seq_len'] for i in micro)
@@ -1053,6 +1066,7 @@ class Trainer:
                             'tokens_per_s': tokens / step_time if step_time > 0 else None,
                             'chunk_size': rank0_info['chunk_size'],
                             'window_size': rank0_info['window_size'],
+                            **sampling,
                             'sample_ids': [s for i in micro for s in i.get('sample_ids', [])],
                             'actions_mask_applied': True,
                             'nonfinite': sum(not math.isfinite(v) for v in vals),
@@ -1081,6 +1095,7 @@ class Trainer:
                             'tokens_per_s': tokens / step_time if step_time > 0 else None,
                             'chunk_size': rank0_info['chunk_size'],
                             'window_size': rank0_info['window_size'],
+                            **sampling,
                             'sample_ids': [s for i in micro for s in i.get('sample_ids', [])],
                             'actions_mask_applied': True,
                             'nonfinite': sum(not math.isfinite(v) for v in vals),
